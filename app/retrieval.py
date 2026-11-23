@@ -91,11 +91,65 @@ def classify_intent(query: str) -> QueryIntent:
     return QueryIntent.TEXT
 
 
+_STORY_TITLE_RE = re.compile(
+    r"(?i)(?:what\s+is\s+)?(?:the\s+)?"
+    r"(?:summary|summar(?:ise|ize)|summarisation|summarization|overview|key\s+points?|"
+    r"important\s+points?)\s+(?:of\s+)?(?:the\s+)?"
+    r"(?:story|passage|text|chapter|lesson|essay|poem|unit|prose)\s+"
+    r"[\"'“”]?(.+?)[\"'“”]?\s*$"
+)
+_SUMMARY_OF_RE = re.compile(
+    r"(?i)^(?:please\s+)?(?:what\s+is\s+)?(?:the\s+)?"
+    r"(?:summary|summar(?:ise|ize)|summarisation|summarization|overview)\s+(?:of\s+)?"
+    r"(?:the\s+)?[\"'“”]?(.+?)[\"'“”]?\s*$"
+)
+_SUMMARIZE_RE = re.compile(
+    r"(?i)^(?:please\s+)?(?:summar(?:ise|ize)|give\s+(?:me\s+)?(?:a\s+)?summary\s+of)\s+"
+    r"(?:the\s+)?(?:story|passage|text|chapter|lesson|essay|poem|unit)?\s*"
+    r"[\"'“”]?(.+?)[\"'“”]?\s*$"
+)
+# "In Voyaging Towards Excellence: Where did …" → keep title + question for search
+_CHAPTER_SCOPE_RE = re.compile(
+    r"(?i)^(?:in|from|about|regarding)\s+[\"'“”]?(.+?)[\"'“”]?\s*:\s*(.+)$"
+)
+_INTERROGATIVE_RE = re.compile(
+    r"(?i)^\s*(?:where|what|why|how|which|who|when|does|did|do|is|are|was|were|"
+    r"can|could|should|would|will|has|have|had|explain|describe|discuss|was|"
+    r"name|list|give|tell)\b"
+)
+
+
+def parse_chapter_scope(query: str) -> tuple[str, str]:
+    """Return (chapter_title, inner_question). Empty title when unscoped."""
+    q = (query or "").strip()
+    m = _CHAPTER_SCOPE_RE.match(q)
+    if not m:
+        return "", q
+    title = re.sub(r"\s+", " ", (m.group(1) or "").strip(" .?!,:;\"'“”"))
+    inner = re.sub(r"\s+", " ", (m.group(2) or "").strip())
+    if len(title) < 3 or not inner:
+        return "", q
+    return title, inner
+
+
 def normalize_search_query(query: str) -> str:
     """Strip textbook pedagogy so dense search hits narrative facts, not the exercise stem."""
     q = (query or "").strip()
     if not q:
         return q
+    chapter, inner = parse_chapter_scope(q)
+    if chapter:
+        # Title anchors the chapter; inner carries the factual needles
+        q = f"{chapter} {inner}"
+    # Prefer the titled work ("summary of the story Why we Travel" → "Why we Travel")
+    # so retrieval does not latch onto "Summary Writing" exercise chapters.
+    for pat in (_STORY_TITLE_RE, _SUMMARIZE_RE, _SUMMARY_OF_RE):
+        m = pat.search(q)
+        if m:
+            title = re.sub(r"\s+", " ", (m.group(1) or "").strip(" .?!,:;"))
+            if len(title) >= 3:
+                q = title
+                break
     q = re.sub(
         r"(?i)^in the story(?:\s+we are told that)?\s*",
         "",
@@ -114,6 +168,226 @@ def normalize_search_query(query: str) -> str:
     )
     q = re.sub(r"\s+", " ", q).strip()
     return q or query.strip()
+
+
+def extract_title_phrase(query: str) -> str:
+    """Short work title used for exact-phrase lexical boosts (may include stopwords)."""
+    chapter, _inner = parse_chapter_scope(query)
+    if chapter:
+        words = re.findall(r"[A-Za-z0-9']+", chapter)
+        if 2 <= len(words) <= 12:
+            return " ".join(words).lower()
+    q = normalize_search_query(query)
+    # Never treat a full interrogative as a "title"
+    if _INTERROGATIVE_RE.search(q):
+        return chapter.lower() if chapter else ""
+    words = re.findall(r"[A-Za-z0-9']+", q or "")
+    if 2 <= len(words) <= 10:
+        return " ".join(words).lower()
+    return ""
+
+
+def extract_quoted_phrases(query: str) -> list[str]:
+    """Phrases in quotes are strong needles (e.g. \"the last straw\")."""
+    found = re.findall(r"[\"“”']([^\"“”']{3,80})[\"“”']", query or "")
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in found:
+        norm = re.sub(r"\s+", " ", p.strip().lower())
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def looks_like_narrative_prose(body: str) -> bool:
+    """First-person autobiographical / essay prose (vs TOC or worksheet)."""
+    low = (body or "").lower()
+    if len((body or "").strip()) < 400:
+        return False
+    # Avoid matching titles like "Why we Travel" — require first-person cues.
+    return bool(
+        re.search(
+            r"(?i)\b(i had|i was|i felt|i scored|my english|my spoken|"
+            r"i joined|my mess|hostel sipping|inferiority complex)\b",
+            low,
+        )
+    )
+
+
+def looks_like_listing_page(body: str) -> bool:
+    low = (body or "").lower()
+    # Mixed glossary+narrative pages still carry the essay — do not treat as TOC.
+    if looks_like_narrative_prose(body):
+        return False
+    if any(m in low for m in _LISTING_MARKERS):
+        return True
+    if _looks_like_exercise(low):
+        return True
+    # Dense TOC-style numbered unit listings
+    if len(re.findall(r"(?i)\b1\.\d+\s+\S+", low)) >= 3:
+        return True
+    return False
+
+
+_BIO_SPAN_RE = re.compile(
+    r"(?is)(?:\*{0,3}Achyut Godbole.*?(?:repute|writer)\.?|"
+    r"\(born\s+\d{4}\).*?(?:\.|$)|"
+    r"This autobiographical sketch.*?(?:\.|$)|"
+    r"He became a Chemical Engineer from IIT[^.]*\.)"
+)
+
+
+def looks_like_author_bio(body: str) -> bool:
+    """Third-person textbook bio sidebars (born year, 'is well known…')."""
+    low = (body or "").lower()
+    bio = bool(
+        re.search(r"\(born\s+\d{4}\)", low)
+        or re.search(r"\bis well known for (?:his|her) writings\b", low)
+        or re.search(r"\bthis autobiographical sketch\b", low)
+        or re.search(r"\bbecame a chemical engineer from iit\b", low)
+        or (
+            re.search(r"\bprolific writer\b", low)
+            and re.search(r"\bmarathi and english\b", low)
+        )
+    )
+    if not bio:
+        return False
+    # Mixed pages: keep as narrative when first-person story voice dominates.
+    if looks_like_narrative_prose(body) and re.search(
+        r"(?i)\b(i had a very simple|i was quite happy|one day, i was sitting|"
+        r"my spoken english|entire education in)\b",
+        low,
+    ):
+        return False
+    return True
+
+
+def strip_author_bio_spans(body: str) -> str:
+    """Remove third-person bio sidebars from a mixed narrative page body."""
+    if not body:
+        return body
+    cleaned = _BIO_SPAN_RE.sub(" ", body)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def prefer_chapter_source(
+    text_hits: list[dict[str, Any]],
+    query: str,
+    *,
+    page_radius: int = 8,
+) -> list[dict[str, Any]]:
+    """
+    When the ask is scoped to a chapter title, keep hits from the source AND
+    page neighborhood of the narrative chapter — a single textbook PDF often
+    also holds the Constitution, TOC, and unrelated units.
+    """
+    if not text_hits:
+        return text_hits
+    chapter, _ = parse_chapter_scope(query)
+    title = (chapter or extract_title_phrase(query) or "").lower()
+    if len(title) < 5:
+        return text_hits
+
+    def _blob(h: dict[str, Any]) -> str:
+        return f"{h.get('title') or ''}\n{h.get('body') or ''}".lower()
+
+    titled_narrative = [
+        h
+        for h in text_hits
+        if title in _blob(h)
+        and looks_like_narrative_prose(str(h.get("body") or ""))
+        and not looks_like_author_bio(str(h.get("body") or ""))
+    ]
+    if not titled_narrative:
+        # Lexical fallback for title pages dense search missed
+        titled_narrative = [
+            h
+            for h in _fetch_title_anchor_hits(title, limit=8)
+            if looks_like_narrative_prose(str(h.get("body") or ""))
+            and not looks_like_author_bio(str(h.get("body") or ""))
+        ]
+    titled = titled_narrative or [
+        h
+        for h in (text_hits + _fetch_title_anchor_hits(title, limit=8))
+        if title in _blob(h) and not looks_like_listing_page(str(h.get("body") or ""))
+    ]
+    if not titled:
+        return text_hits
+
+    # Anchor on the densest narrative title page (not TOC/ice-breakers)
+    titled.sort(
+        key=lambda h: (
+            0 if looks_like_narrative_prose(str(h.get("body") or "")) else 1,
+            1 if looks_like_listing_page(str(h.get("body") or "")) else 0,
+            -len(str(h.get("body") or "")),
+        )
+    )
+    source = str(titled[0].get("source") or "")
+    center = int(titled[0].get("page") or 0)
+    if not source or center <= 0:
+        return text_hits
+    lo = max(1, center - page_radius)
+    hi = center + page_radius
+
+    pooled = list(text_hits)
+    try:
+        extra = fetch_text_by_source_pages(source, list(range(lo, hi + 1)))
+        pooled = _merge_text_hits(pooled, extra)
+    except Exception:  # noqa: BLE001
+        pass
+
+    same = [
+        h
+        for h in pooled
+        if str(h.get("source") or "") == source
+        and lo <= int(h.get("page") or 0) <= hi
+    ]
+    same_sorted = sorted(
+        same,
+        key=lambda h: (
+            0 if looks_like_narrative_prose(str(h.get("body") or "")) else 1,
+            1 if looks_like_listing_page(str(h.get("body") or "")) else 0,
+            1 if looks_like_author_bio(str(h.get("body") or "")) else 0,
+            -len(str(h.get("body") or "")),
+        ),
+    )
+    return same_sorted or text_hits
+
+
+def _fetch_title_anchor_hits(title: str, *, limit: int = 6) -> list[dict[str, Any]]:
+    """Lexical fallback: find chunks whose body contains the chapter title."""
+    title = (title or "").strip().lower()
+    if len(title) < 5:
+        return []
+    try:
+        return lexical_retrieve(title, limit=limit)
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def is_literature_query(query: str) -> bool:
+    """True for textbook prose/story questions that need multi-page narrative CONTEXT."""
+    q = (query or "").strip()
+    if not q:
+        return False
+    if parse_chapter_scope(q)[0]:
+        return True
+    if re.search(
+        r"(?i)\b(narrator|writer|author|protagonist|passage|story|essay|chapter|"
+        r"self-esteem|inferiority complex|hostel mess|convent educated|"
+        r"voyaging towards excellence|why we travel|an astrologer.?s day)\b",
+        q,
+    ):
+        return True
+    # Solapur/IIT/Marathi co-occurrence is distinctive to this prose unit
+    hits = sum(
+        1
+        for t in ("solapur", "iit", "marathi", "mumbai", "skyscraper", "rank holder")
+        if t in q.lower()
+    )
+    return hits >= 2
 
 
 def rewrite_query(query: str, history: list[dict[str, str]] | None = None) -> str:
@@ -231,7 +505,14 @@ def hybrid_retrieve(
         output_fields=TEXT_FIELDS,
         filt=filt,
     )
-    text_hits = heuristic_rerank(text_hits, query=search_q)[: max(top_k, text_top // fetch_mult)]
+    # Keyword path: recover paraphrase needles dense search misses
+    lex_limit = max(top_k, 8)
+    if cfg.get("lexical_retrieve_enabled", True):
+        lexical_hits = lexical_retrieve(search_q, limit=lex_limit)
+        text_hits = _merge_text_hits(text_hits, lexical_hits)
+    text_hits = heuristic_rerank(text_hits, query=search_q)[
+        : max(top_k, text_top // fetch_mult)
+    ]
     image_hits: list[dict[str, Any]] = []
     if cfg.get("enable_image_search", True):
         image_hits = _search_collection(
@@ -332,6 +613,19 @@ _EXERCISE_MARKERS = (
     "guess the meaning",
 )
 
+# Listing / chrome pages that mention a title without carrying the narrative.
+_LISTING_MARKERS = (
+    "acknowledgements",
+    "acknowledgment",
+    "section one",
+    "section two",
+    "section three",
+    "contents",
+    "table of contents",
+    "ice breakers",
+    "brainstorming",
+)
+
 
 _QUERY_STOP = frozenset(
     {
@@ -368,8 +662,69 @@ _QUERY_STOP = frozenset(
         "this",
         "that",
         "it",
+        "through",
+        "into",
+        "their",
+        "them",
+        "they",
+        "been",
+        "being",
+        "have",
+        "has",
+        "had",
+        "will",
+        "would",
+        "can",
+        "could",
+        "should",
+        "than",
+        "then",
+        "also",
+        "just",
+        "only",
+        "very",
+        "your",
+        "you",
+        "our",
+        "summary",
+        "summarise",
+        "summarize",
+        "summarisation",
+        "summarization",
+        "overview",
+        "story",
+        "passage",
+        "chapter",
+        "lesson",
+        "essay",
+        "poem",
+        "brief",
+        "points",
+        "important",
+        "key",
     }
 )
+
+# Textbook Q stems often paraphrase the passage; expand for lexical recall.
+_TERM_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "attractions": ("wonders", "sights", "temples"),
+    "attraction": ("wonder", "sight"),
+    "promoted": ("broadcast", "advertise"),
+    "promote": ("broadcast", "advertise"),
+    "customers": ("people", "patrons", "youth"),
+    "customer": ("person", "patron"),
+    "city's": ("city", "francisco", "kyoto"),
+    "cities": ("city",),
+    "worn": ("wear", "wearing", "backwards"),
+    "caps": ("cap", "hat"),
+    "posters": ("poster",),
+    "conversation": ("converse", "conversed", "speak", "speaking"),
+    "language": ("english", "marathi"),
+    "reconsider": ("determination", "self-esteem", "give up", "fight back"),
+    "insulted": ("insulting", "humiliated", "humiliation"),
+    "personality": ("determination", "self-esteem", "fight back"),
+    "background": ("convent", "educated"),
+}
 
 
 def _query_content_terms(query: str) -> list[str]:
@@ -377,9 +732,161 @@ def _query_content_terms(query: str) -> list[str]:
     return [t for t in toks if t not in _QUERY_STOP and len(t) > 2]
 
 
+def _expanded_query_terms(query: str) -> list[str]:
+    """Content terms plus light synonym expansions (deduped, order preserved)."""
+    base = _query_content_terms(query)
+    out: list[str] = []
+    seen: set[str] = set()
+    # Quoted needles first (highest priority for lexical recall)
+    for qp in extract_quoted_phrases(query):
+        if qp not in seen:
+            seen.add(qp)
+            out.append(qp)
+    phrase = extract_title_phrase(query)
+    # Keep full title phrase so lexical LIKE can match "why we travel"
+    # even when individual words (why/we) are stopwords.
+    if phrase and phrase not in seen:
+        seen.add(phrase)
+        out.append(phrase)
+    for t in base:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+        for syn in _TERM_SYNONYMS.get(t, ()):
+            if syn not in seen and syn not in _QUERY_STOP and len(syn) > 2:
+                seen.add(syn)
+                out.append(syn)
+    return out
+
+
 def _looks_like_exercise(text: str) -> bool:
     low = (text or "").lower()
     return any(m in low for m in _EXERCISE_MARKERS)
+
+
+def _lexical_score(blob: str, terms: list[str]) -> tuple[float, int]:
+    """Return (lex_score, hit_count) for lowercase blob vs query terms."""
+    lex = 0.0
+    hits_n = 0
+    for t in terms:
+        if t in blob:
+            hits_n += 1
+            # Multi-word title phrases are strong needles
+            if " " in t:
+                lex += 8.0
+            else:
+                lex += 2.5 if len(t) >= 5 else 1.0
+            if t in {"charge", "charged", "pies", "anna", "rupees", "cost", "price", "fee"}:
+                lex += 3.0
+    if hits_n >= 2:
+        lex += 2.0
+    if hits_n >= 3:
+        lex += 2.0
+    return lex, hits_n
+
+
+def lexical_retrieve(
+    query: str,
+    *,
+    limit: int = 12,
+) -> list[dict[str, Any]]:
+    """
+    Keyword recall from SQL chunk_text.
+
+    Dense embeddings often miss textbook paraphrase questions
+    (e.g. \"attractions…posters\" vs \"broadcast the wonders\"). SQL LIKE
+    recovers distinctive terms like baseball / posters / San Francisco.
+    """
+    terms = _expanded_query_terms(query)
+    # Prefer distinctive terms (len>=5) for the SQL filter to keep it selective.
+    # Multi-word title phrases always qualify (spaces count toward length).
+    filter_terms = [t for t in terms if len(t) >= 4 or " " in t][:8] or terms[:6]
+    if not filter_terms:
+        return []
+    try:
+        from app.db.models import ChunkRecord, Document
+        from app.db.session import get_session, init_db
+
+        init_db()
+        scored: list[tuple[float, dict[str, Any]]] = []
+        with get_session() as session:
+            # OR across terms; score in Python
+            from sqlalchemy import or_
+
+            clauses = [ChunkRecord.chunk_text.ilike(f"%{t}%") for t in filter_terms]
+            rows = (
+                session.query(ChunkRecord, Document)
+                .join(Document, Document.id == ChunkRecord.document_id)
+                .filter(ChunkRecord.indexable.is_(True))
+                .filter(or_(*clauses))
+                .limit(max(80, limit * 8))
+                .all()
+            )
+            for chunk, doc in rows:
+                body = str(chunk.chunk_text or "")
+                blob = body.lower()
+                lex, hits_n = _lexical_score(blob, terms)
+                if hits_n < 1:
+                    continue
+                # Require 2+ expanded-term hits when query has several content words
+                if len(terms) >= 3 and hits_n < 2 and lex < 3.0:
+                    continue
+                source = str(doc.original_filename or doc.name or "")
+                payload = {
+                    "type": chunk.chunk_type or "text",
+                    "title": (chunk.section_heading or "")[:200],
+                    "source": source,
+                    "source_loc": f"page:{chunk.page_number}",
+                    "page": int(chunk.page_number or 0),
+                    "tags": ["text", "lexical"],
+                    "file_path": chunk.okf_path or "",
+                    "version": doc.document_version or "",
+                    "section": chunk.section_heading or "",
+                    "body": body,
+                    "chunk_id": chunk.id,
+                    "document_id": chunk.document_id,
+                    "associated_image_ids": list(chunk.associated_image_ids or []),
+                    "content_hash": chunk.content_hash or "",
+                    "access_scope": doc.access_scope or "internal",
+                    "distance": float(lex),  # higher is better for IP-style sort
+                    "lexical_score": float(lex),
+                }
+                scored.append((lex, payload))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [p for _, p in scored[:limit]]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("lexical_retrieve failed: %s", exc)
+        return []
+
+
+def _merge_text_hits(
+    dense: list[dict[str, Any]],
+    lexical: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Union dense + lexical hits; prefer denser metadata when ids collide."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _key(h: dict[str, Any]) -> str:
+        cid = str(h.get("chunk_id") or "").strip()
+        if cid:
+            return f"c:{cid}"
+        return f"p:{h.get('source')}|{h.get('page')}|{hash(str(h.get('body') or '')[:120])}"
+
+    for h in dense:
+        k = _key(h)
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(h)
+    for h in lexical:
+        k = _key(h)
+        if k in seen:
+            # Keep denser row but stamp lexical_score if denser lacked it
+            continue
+        seen.add(k)
+        out.append(h)
+    return out
 
 
 def heuristic_rerank(
@@ -394,32 +901,42 @@ def heuristic_rerank(
     entity (e.g. \"astrologer\") over the narrative sentence that holds the fact.
     Boost chunks that contain distinctive query terms; demote exercise chrome.
     """
-    terms = _query_content_terms(query)
+    terms = _expanded_query_terms(query)
+    title_phrase = extract_title_phrase(query)
 
     def score(h: dict[str, Any]) -> tuple:
         body = str(h.get("body") or "")
         title = str(h.get("title") or "")
         blob = f"{title}\n{body}".lower()
         is_table = 0 if str(h.get("type") or "") == "table" else 1
-        exercise = 1 if _looks_like_exercise(blob) else 0
+        lex, _hits_n = _lexical_score(blob, terms)
+        if h.get("lexical_score") is not None:
+            try:
+                lex = max(lex, float(h.get("lexical_score") or 0.0))
+            except (TypeError, ValueError):
+                pass
+        listing = 0
+        # Exact title hit (e.g. "Why we Travel") outranks summary-writing exercises
+        if title_phrase and title_phrase in blob:
+            lex += 12.0
+            body_len = len(body.strip())
+            is_listing = any(m in blob for m in _LISTING_MARKERS)
+            # TOC / acknowledgements / ice-breakers name the work but are not the essay.
+            if is_listing and body_len < 1500:
+                listing = 1
+                lex -= 14.0
+            elif body_len >= 500:
+                lex += 6.0
+            # Heading-style title near the top of the chunk
+            if title_phrase in blob[:220]:
+                lex += 4.0
+        # Mixed glossary+narrative pages (e.g. Why we Travel p.85) carry
+        # "Guess the meaning" chrome; do not bury strong lexical needles.
+        exercise = 1 if (_looks_like_exercise(blob) and lex < 4.0) else 0
         low_info = 1 if len(body.strip()) < 300 and body.strip().endswith("?") else 0
-        # Lexical overlap: rare/long terms weigh more
-        lex = 0.0
-        for t in terms:
-            if t in blob:
-                lex += 2.5 if len(t) >= 5 else 1.0
-                # Extra boost when term appears near money/quantity cues
-                if t in {"charge", "charged", "pies", "anna", "rupees", "cost", "price", "fee"}:
-                    lex += 3.0
-        # Prefer chunks that contain >=2 query terms
-        hits_n = sum(1 for t in terms if t in blob)
-        if hits_n >= 2:
-            lex += 2.0
-        if hits_n >= 3:
-            lex += 2.0
         dist = float(h.get("distance") or 0.0)
-        # Sort: tables first, non-exercise, non-low-info, higher lex, higher distance (IP)
-        return (is_table, exercise, low_info, -lex, -dist)
+        # Sort: tables first, non-listing, non-exercise, non-low-info, higher lex, higher distance
+        return (is_table, listing, exercise, low_info, -lex, -dist)
 
     return sorted(text_hits, key=score)
 

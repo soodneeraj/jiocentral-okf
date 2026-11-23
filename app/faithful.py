@@ -90,6 +90,44 @@ _STOPWORDS = frozenset(
         "that",
         "what",
         "how",
+        "which",
+        "when",
+        "where",
+        "who",
+        "why",
+        "whom",
+        "whose",
+        "through",
+        "into",
+        "over",
+        "under",
+        "about",
+        "than",
+        "then",
+        "also",
+        "just",
+        "only",
+        "very",
+        "can",
+        "could",
+        "would",
+        "should",
+        "will",
+        "does",
+        "did",
+        "has",
+        "have",
+        "had",
+        "was",
+        "were",
+        "been",
+        "being",
+        "their",
+        "them",
+        "they",
+        "you",
+        "your",
+        "our",
         "do",
         "i",
         "me",
@@ -121,18 +159,65 @@ def score_body_for_query(body: str, query: str) -> float:
     for fig in extract_figure_refs(query):
         if re.search(rf"(?i)\bfig(?:ure)?\.?\s*{re.escape(fig)}\b", body):
             score += 8.0
-    for kw in query_keywords(query):
-        # whole-word-ish count, capped
-        hits = len(re.findall(rf"(?i)\b{re.escape(kw)}\b", text))
+    # Prefer expanded terms (attractions→wonders) so paraphrase Qs still rank
+    try:
+        from app.retrieval import _expanded_query_terms, _LISTING_MARKERS, _looks_like_exercise
+
+        kws = _expanded_query_terms(query)
+    except Exception:  # noqa: BLE001
+        kws = query_keywords(query)
+        _LISTING_MARKERS = ()  # type: ignore[assignment]
+        def _looks_like_exercise(_t: str) -> bool:  # type: ignore[misc]
+            return False
+    for kw in kws:
+        # Multi-word phrases: substring match (word-boundary regex breaks on spaces)
+        if " " in kw:
+            if kw in text:
+                score += 6.0
+            continue
+        # Prefer substring for possessives (city's ↔ city) on short stems
+        if "'" in kw:
+            stem = kw.split("'")[0]
+            hits = len(re.findall(rf"(?i)\b{re.escape(stem)}\b", text))
+        else:
+            hits = len(re.findall(rf"(?i)\b{re.escape(kw)}\b", text))
         if hits:
             score += min(hits, 3) * (2.5 if len(kw) >= 5 else 1.2)
     if re.search(r"(?i)steps?\s+to\s+follow", text):
         score += 1.0
     # Prefer passages that start near the ask (dispatch inbox etc.)
     head = text[:400]
-    for kw in query_keywords(query)[:6]:
-        if re.search(rf"(?i)\b{re.escape(kw)}\b", head):
+    for kw in kws[:8]:
+        if " " in kw:
+            if kw in head:
+                score += 2.0
+            continue
+        stem = kw.split("'")[0] if "'" in kw else kw
+        if re.search(rf"(?i)\b{re.escape(stem)}\b", head):
             score += 1.5
+    # Textbook: prefer first-person narrative over TOC / ice-breaker chrome
+    if re.search(r"(?i)\b(narrator|writer|author|passage|story)\b", query or ""):
+        if re.search(r"(?i)\b(i had|i was|i felt|my english|my spoken|i joined)\b", text):
+            score += 8.0
+        if any(m in text for m in _LISTING_MARKERS) or _looks_like_exercise(text):
+            score -= 10.0
+        try:
+            from app.retrieval import looks_like_author_bio
+
+            if looks_like_author_bio(text):
+                # Bio sidebars often state campus/year; narrative questions should not
+                # treat them as the autobiographical passage.
+                score -= 15.0
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        from app.retrieval import extract_quoted_phrases
+
+        for qp in extract_quoted_phrases(query):
+            if qp and qp in text:
+                score += 20.0
+    except Exception:  # noqa: BLE001
+        pass
     return score
 
 
@@ -254,11 +339,46 @@ def select_focused_hits(
     """Keep only the best-matching page(s) for a concise answer."""
     if not hits:
         return []
+    quoted: list[str] = []
+    listing_fn = None
+    try:
+        from app.retrieval import extract_quoted_phrases, looks_like_listing_page
+
+        quoted = extract_quoted_phrases(query)
+        listing_fn = looks_like_listing_page
+    except Exception:  # noqa: BLE001
+        listing_fn = None
+
     scored: list[tuple[float, dict[str, Any]]] = []
     for h in hits:
         body = str(h.get("body") or "")
-        scored.append((score_body_for_query(body, query), h))
+        score = score_body_for_query(body, query)
+        # Honor SQL lexical recall scores so dense-miss needles stay on top
+        try:
+            lex = float(h.get("lexical_score") or 0.0)
+        except (TypeError, ValueError):
+            lex = 0.0
+        if lex > 0:
+            score += min(lex, 30.0) * 0.35
+        low = body.lower()
+        for qp in quoted:
+            if qp and qp in low:
+                score += 30.0
+        if listing_fn and listing_fn(body):
+            score -= 12.0
+        scored.append((score, h))
     scored.sort(key=lambda t: t[0], reverse=True)
+
+    # Quoted needles (e.g. "the last straw") beat chapter-title TOC hits
+    if quoted:
+        needle_hits = [
+            (s, h)
+            for s, h in scored
+            if any(qp in str(h.get("body") or "").lower() for qp in quoted)
+        ]
+        if needle_hits:
+            scored = needle_hits + [x for x in scored if x not in needle_hits]
+
     best_score = scored[0][0]
     # Always keep the top hit; add others only if close in score and different page
     kept: list[dict[str, Any]] = []

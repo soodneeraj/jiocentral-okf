@@ -32,7 +32,11 @@ from app.retrieval import (
     fetch_images_for_pages,
     heuristic_rerank,
     hybrid_retrieve,
+    is_literature_query,
+    looks_like_author_bio,
+    prefer_chapter_source,
     prefer_pipeline_chunks,
+    strip_author_bio_spans,
 )
 from app.utils import load_config, okf_bundle_dir
 
@@ -47,7 +51,8 @@ RULES:
 4. RELATED IMAGES are evidence. Only reference an image when it belongs to the same source/page as used text. Include image_path as a markdown image. Never invent images.
 5. Refuse with exactly "Not found in approved OKF bundle" ONLY when CONTEXT has no passage that supports the question. If CONTEXT describes the facts (even without using the question's wording), you MUST answer.
 6. For list / discuss / qualities / "remarkable" / "exceptional" questions: synthesize a clear structured answer (short intro + numbered points + brief conclusion) that is fully entailed by CONTEXT. Do not refuse merely because the document does not already print a numbered list.
-7. Prefer a ChatGPT-style grounded answer: organize facts from CONTEXT; quote sparingly; do not dump the entire passage unless the user asks for the exact text.
+7. Prefer a ChatGPT-style grounded answer: organize facts from CONTEXT; quote sparingly; do not dump the entire passage unless the user asks for the exact text. Prefer prose narrative pages over contents/ice-breaker worksheets when both appear.
+7b. If asked for an exact name / year / campus / numeric rank / exact count that CONTEXT does not state precisely, refuse with the exact line in rule 5 (do not invent).
 8. Conversation history is for reference resolution ONLY — facts must come from CONTEXT.
 9. Distinguish explicit document facts from visual interpretations marked as [VLM].
 10. If sources conflict, state the conflict with citations.
@@ -65,7 +70,13 @@ CONTEXT:
 
 _LIT_EXPAND_RE = re.compile(
     r"(?i)\b(story|passage|qualities|exceptional|remarkable|discuss|list the|"
-    r"in the (?:story|passage|text)|astrologer|town hall)\b"
+    r"in the (?:story|passage|text)|astrologer|town hall|narrator|writer|"
+    r"self-esteem|inferiority|solapur|hostel mess|convent)\b"
+)
+_STORY_SUMMARY_RE = re.compile(
+    r"(?i)\b(story|passage|essay|chapter|lesson|poem|prose|unit)\b|"
+    r"\bwhy we travel\b|\ban astrologer.?s day\b|\bthe cop and the anthem\b|"
+    r"\bvoyaging towards excellence\b"
 )
 
 
@@ -352,15 +363,78 @@ def rag_answer(
             query=str(retrieved.get("search_query") or query or ""),
         )
     )
+    # Chapter-scoped literature asks must stay on the titled source + page band
+    # (a textbook PDF also holds Constitution / TOC / other units).
+    text_hits = prefer_chapter_source(text_hits, query)
+
+    lit_qa = query_mode == "qa" and is_literature_query(query or "")
+    _exact_probe = bool(
+        re.search(
+            r"(?i)\b(exact rank|exact number|how many|which (?:iit )?campus|"
+            r"what was the name|in which year|what year)\b",
+            query or "",
+        )
+    )
+    # Exact campus/year probes must not be answered from author-bio sidebars.
+    if lit_qa and _exact_probe and text_hits:
+        narrative_only = [
+            h for h in text_hits if not looks_like_author_bio(str(h.get("body") or ""))
+        ]
+        if narrative_only:
+            text_hits = narrative_only
 
     best_source = str(text_hits[0].get("source") or "") if text_hits else ""
     allowed_sources = {best_source} if best_source else set()
+    # Story/essay summaries AND literature prose QA need contiguous narrative pages
+    # (TOC / ice-breaker hits must not collapse CONTEXT to a single listing page).
+    narrative_focus_page: int | None = None
+    if text_hits and (
+        (query_mode == "summary" and _STORY_SUMMARY_RE.search(query or ""))
+        or lit_qa
+    ):
+        win = max(int(cfg.get("faithful_page_window", 0)), 4 if lit_qa else 4)
+        text_hits = select_focused_hits(text_hits, query, max_pages=2)
+        narrative_focus_page = int(text_hits[0].get("page") or 0) if text_hits else None
+        text_hits = expand_contiguous_text(text_hits, window=win)
+        # Expand re-fetches whole pages; drop/strip bio sidebars for exact probes
+        # so sidebar "IIT Mumbai in 1972" cannot answer narrator campus/year.
+        if lit_qa and _exact_probe and text_hits:
+            cleaned: list[dict] = []
+            for h in text_hits:
+                if looks_like_author_bio(str(h.get("body") or "")):
+                    continue
+                body = strip_author_bio_spans(str(h.get("body") or ""))
+                if not body.strip():
+                    continue
+                row = dict(h)
+                row["body"] = body
+                cleaned.append(row)
+            if cleaned:
+                text_hits = cleaned
+        if text_hits:
+            best_source = str(text_hits[0].get("source") or best_source)
+            allowed_sources = {best_source} if best_source else allowed_sources
+            if narrative_focus_page:
+                focused = [
+                    h
+                    for h in text_hits
+                    if int(h.get("page") or 0) == narrative_focus_page
+                ]
+                others = [
+                    h
+                    for h in text_hits
+                    if int(h.get("page") or 0) != narrative_focus_page
+                ]
+                if focused:
+                    text_hits = focused + others
 
-    # Focused faithful assembly: best page only (optional small window)
+    # Focused faithful assembly: best page only (optional small window).
+    # Skip for literature prose — multi-page narrative CONTEXT is required.
     use_faithful = (
         bool(cfg.get("document_faithful_answers", True))
         and bool(text_hits)
         and query_mode in {"procedure", "qa"}
+        and not lit_qa
     )
     if use_faithful:
         win = int(cfg.get("faithful_page_window", 0))
@@ -477,17 +551,44 @@ def rag_answer(
         if (
             text_hits
             and query_mode == "qa"
+            and not _exact_probe
             and "not found in approved okf bundle" in (answer or "").lower()
-            and _LIT_EXPAND_RE.search(query or "")
+            and (_LIT_EXPAND_RE.search(query or "") or lit_qa)
+        ):
+            # Only retry when CONTEXT likely holds a narrative needle for the ask
+            ctx_blob = " ".join(str(h.get("body") or "") for h in text_hits).lower()
+            from app.retrieval import extract_quoted_phrases
+
+            quotes = extract_quoted_phrases(query)
+            has_needle = (not quotes) or any(qp in ctx_blob for qp in quotes)
+            if has_needle and len(ctx_blob) > 400:
+                retry_messages = list(messages) + [
+                    {
+                        "role": "user",
+                        "content": (
+                            "CONTEXT does support this question. Using only CONTEXT, write a "
+                            "direct grounded answer with a Reference citation. "
+                            "Do not answer Not found."
+                        ),
+                    }
+                ]
+                retry = _chat(retry_messages)
+                if retry and "not found in approved okf bundle" not in retry.lower():
+                    answer = retry
+        # Same for story/passage summaries: refuse is wrong when narrative CONTEXT exists.
+        if (
+            text_hits
+            and query_mode == "summary"
+            and "not found in approved okf bundle" in (answer or "").lower()
         ):
             retry_messages = list(messages) + [
                 {
                     "role": "user",
                     "content": (
-                        "CONTEXT does support this question. Using only CONTEXT, write a "
-                        "structured answer with a short intro, numbered exceptional "
-                        "qualities/facts, a one-line conclusion, and a Reference citation. "
-                        "Do not answer Not found."
+                        "CONTEXT contains the requested work. Using only CONTEXT, write a "
+                        "100–200 word paragraph summary that covers the context and the "
+                        "important points so a reader understands the story/passage. "
+                        "Cite sources. Do not answer Not found."
                     ),
                 }
             ]

@@ -36,10 +36,12 @@ MODE: MCQ / True-False
 SUMMARY_PROMPT_ADDENDUM = """
 MODE: SUMMARIZATION
 - Produce a grounded summary using ONLY CONTEXT (no outside knowledge).
-- Prefer concise bullet points when the user asks for bullets/key points; otherwise a short paragraph summary.
-- Cover only facts present in CONTEXT; omit speculation.
-- If CONTEXT is insufficient, respond exactly: "Not found in approved OKF bundle"
+- Default length: one clear paragraph of about 100–200 words (hard max ~200 unless the user asks for bullets/key points).
+- For a story / passage / essay / chapter: cover the context (author or setting when present in CONTEXT), the central ideas, and the important points so a reader can understand the piece. Do not omit major themes or turning points that CONTEXT supports.
+- Prefer narrative/prose passages over worksheet, brainstorming, glossary, or "summary writing" exercise chrome when both appear.
+- Paraphrase tightly; quote sparingly; omit speculation and invented plot.
 - Include citation tags for major claims.
+- Refuse with exactly "Not found in approved OKF bundle" ONLY when CONTEXT has no narrative or topical content about the requested work.
 """.strip()
 
 QA_PROMPT_ADDENDUM = """
@@ -48,6 +50,11 @@ MODE: QUESTION ANSWERING
 - Prefer multi-passage synthesis when several sections are needed.
 - For textbook-style prompts (list / discuss / qualities / remarkable place): produce a ChatGPT-like structured answer from CONTEXT facts — numbered points with brief evidence — even if CONTEXT never uses those headings.
 - Do not dump the full passage; organize and paraphrase tightly while staying faithful.
+- Prefer narrative/autobiographical prose over table-of-contents, ice-breaker, or brainstorming exercise chrome.
+- WH-word flexibility: if CONTEXT states the fact in different wording (e.g. "entire education in Marathi" for "where … educated"), answer with that fact — do not refuse.
+- Exactness: if the question asks for an exact name, year, campus, numeric rank, or exact count and CONTEXT only has a vague/partial statement (or none), respond exactly "Not found in approved OKF bundle".
+- For narrator/story questions: ground answers in first-person autobiographical prose. Do not treat third-person author biography sidebars (e.g. "born 19xx", "became a … from IIT … in 19xx") as stating the narrator's campus/year inside the story unless the narrative voice itself says so.
+- Keep characters distinct: if asked about a senior student / classmate / "guy", answer about that person (e.g. convent-educated), not the narrator's own schooling.
 """.strip()
 
 PROCEDURE_NOTE = "procedure"  # handled by faithful path; prompt unused

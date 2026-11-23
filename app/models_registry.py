@@ -39,7 +39,7 @@ class ModelRegistry:
                 params={
                     "fallback": self.cfg.get("chat_model_fallback"),
                     "num_ctx": self.cfg.get("chat_num_ctx", 4096),
-                    "num_predict": self.cfg.get("chat_num_predict", 512),
+                    "num_predict": self.cfg.get("chat_num_predict", 2048),
                 },
             ),
             "embedding": ModelSpec(

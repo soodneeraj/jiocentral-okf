@@ -82,6 +82,8 @@ rerank_model: ""
 rerank_provider: heuristic
 # Over-fetch dense hits before lexical/heuristic rerank (exercise pages often outrank facts)
 retrieval_overfetch_factor: 4
+# SQL keyword recall for textbook paraphrase questions dense embeddings miss
+lexical_retrieve_enabled: true
 max_context_chars: 24000
 page_expansion_limit: 2
 query_intent_enabled: true
