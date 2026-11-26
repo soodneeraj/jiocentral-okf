@@ -191,15 +191,91 @@ footer { display: none !important; }
   pointer-events: none !important;
   overflow: hidden !important;
 }
-#okf-sidebar #okf-delete-chat button {
+#okf-sidebar .okf-hist-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0.35rem 0 0.5rem;
+}
+#okf-sidebar #okf-delete-selected button,
+#okf-sidebar #okf-delete-all button {
   background: transparent !important;
   border: 1px solid #3f3f46 !important;
   color: #a1a1aa !important;
   border-radius: 8px !important;
-  min-height: 36px !important;
+  min-height: 32px !important;
   height: auto !important;
-  line-height: 1.3 !important;
-  margin-top: 0.5rem !important;
+  line-height: 1.25 !important;
+  font-size: 0.78rem !important;
+  padding: 0.35rem 0.55rem !important;
+  flex: 1 1 auto;
+}
+#okf-sidebar #okf-delete-all button {
+  border-color: #7f1d1d !important;
+  color: #fca5a5 !important;
+}
+.okf-recent-row {
+  display: flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  width: 100% !important;
+  box-sizing: border-box !important;
+  border-radius: 8px !important;
+  padding: 4px 6px 4px 8px !important;
+  min-height: 40px !important;
+}
+.okf-recent-row:hover {
+  background: #212121 !important;
+}
+.okf-recent-row.is-active {
+  background: #2f2f2f !important;
+}
+.okf-recent-row input.okf-recent-check {
+  flex: 0 0 auto;
+  width: 14px !important;
+  height: 14px !important;
+  margin: 0 !important;
+  cursor: pointer !important;
+  accent-color: #10a37f;
+}
+.okf-recent-row .okf-recent-item {
+  flex: 1 1 auto !important;
+  width: auto !important;
+  padding: 6px 4px !important;
+  min-height: 0 !important;
+  background: transparent !important;
+}
+.okf-recent-row .okf-recent-item:hover {
+  background: transparent !important;
+}
+.okf-recent-del {
+  flex: 0 0 auto;
+  background: transparent !important;
+  border: none !important;
+  color: #71717a !important;
+  cursor: pointer !important;
+  font-size: 16px !important;
+  line-height: 1 !important;
+  padding: 4px 6px !important;
+  border-radius: 6px !important;
+}
+.okf-recent-del:hover {
+  color: #fca5a5 !important;
+  background: #3f1d1d !important;
+}
+#okf-selected-ids,
+#okf-delete-one,
+#okf-delete-one-btn {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  opacity: 0 !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+}
+#okf-selected-ids,
+#okf-delete-one {
+  pointer-events: none !important;
 }
 #okf-main {
   background: var(--okf-bg) !important;
@@ -360,17 +436,41 @@ def _append_extra_images(text: str, images: list[dict[str, Any]] | None) -> str:
     return "".join(parts).strip()
 
 
+def _append_tables_html(text: str, tables: list[dict[str, Any]] | None) -> str:
+    """Append structured HTML tables (prefer html; fall back to markdown)."""
+    if not tables:
+        return text
+    # Orchestrator may already have appended markdown under this heading
+    if "### Retrieved tables" in (text or ""):
+        # Upgrade markdown block by appending HTML renders beneath
+        parts = [text.rstrip(), ""]
+    else:
+        parts = [text.rstrip(), "", "### Retrieved tables", ""]
+    for t in tables:
+        cite = f"{t.get('source') or ''} · page {t.get('page')}".strip(" ·")
+        html = str(t.get("html") or "").strip()
+        if html:
+            parts.append(f"**Table (HTML)** ({cite})\n\n{html}\n")
+        elif not (text or "") or "### Retrieved tables" not in (text or ""):
+            md = str(t.get("markdown") or "").strip()
+            if md:
+                parts.append(f"**Table** ({cite})\n\n{md}\n")
+    return "\n".join(parts).strip()
+
+
 def _format_assistant_message(
     answer: str,
     *,
     images: list[dict[str, Any]] | None = None,
+    tables: list[dict[str, Any]] | None = None,
     sources: list[dict[str, Any]] | None = None,
     mode: str = "",
     confidence: str = "",
     cache_tag: str = "",
 ) -> str:
-    """Full document answer (text + figures) rendered inside the chat bubble."""
+    """Full document answer (text + figures + tables) rendered inside the chat bubble."""
     body = _append_extra_images(_rewrite_md_images(answer or ""), images)
+    body = _append_tables_html(body, tables)
     meta_bits: list[str] = []
     if mode:
         meta_bits.append(f"mode: {mode}")
@@ -424,7 +524,7 @@ def _choice_for_id(conversation_id: str | None) -> str | None:
 
 
 def _render_recents_html(selected_id: str | None = None) -> str:
-    """Simple ChatGPT-style list rows (one entry per chat)."""
+    """ChatGPT-style list with multi-select checkboxes and per-row delete."""
     rows = _list_conversations()
     if not rows:
         return (
@@ -436,10 +536,18 @@ def _render_recents_html(selected_id: str | None = None) -> str:
     for row in rows:
         title, cid = row.rsplit("::", 1)
         active = " is-active" if selected_id and cid == selected_id else ""
+        safe_choice = html.escape(row, quote=True)
+        safe_title = html.escape(title)
+        safe_cid = html.escape(cid, quote=True)
         items.append(
-            f'<div class="okf-recent-item{active}" role="button" tabindex="0" '
-            f'data-choice="{html.escape(row, quote=True)}">'
-            f"{html.escape(title)}</div>"
+            f'<div class="okf-recent-row{active}" data-id="{safe_cid}">'
+            f'<input type="checkbox" class="okf-recent-check" data-id="{safe_cid}" '
+            f'title="Select chat" />'
+            f'<div class="okf-recent-item" role="button" tabindex="0" '
+            f'data-choice="{safe_choice}">{safe_title}</div>'
+            f'<button type="button" class="okf-recent-del" data-id="{safe_cid}" '
+            f'title="Delete this chat" aria-label="Delete chat">×</button>'
+            f"</div>"
         )
     return f'<div class="okf-recents-list">{"".join(items)}</div>'
 
@@ -452,12 +560,29 @@ def _refresh_history_ui(selected_id: str | None = None) -> tuple[Any, Any]:
     )
 
 
+def _empty_chat_outputs(status: str = "") -> tuple[Any, ...]:
+    return (
+        [],
+        None,
+        "",
+        *_refresh_history_ui(None),
+        "",
+        "",
+        "",
+        None,
+        status,
+    )
+
+
+# Gradio 4: hidden textbox .change via DOM setBox is unreliable. Per-row delete
+# stashes the id on window and clicks a real Gradio button whose js() returns it.
 RECENTS_JS = """
 () => {
   if (window.__okfRecentsWired) return;
   window.__okfRecentsWired = true;
-  const pick = (choice) => {
-    const root = document.querySelector('#okf-conv-pick');
+  window.__okfPendingDelete = '';
+  const setBox = (sel, value) => {
+    const root = document.querySelector(sel);
     if (!root) return;
     const input = root.querySelector('textarea') || root.querySelector('input');
     if (!input) return;
@@ -465,15 +590,35 @@ RECENTS_JS = """
       ? window.HTMLTextAreaElement.prototype
       : window.HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-    if (desc && desc.set) desc.set.call(input, choice);
-    else input.value = choice;
+    if (desc && desc.set) desc.set.call(input, value);
+    else input.value = value;
     input.dispatchEvent(new Event('input', { bubbles: true }));
     input.dispatchEvent(new Event('change', { bubbles: true }));
   };
+  const clickGradio = (sel) => {
+    const root = document.querySelector(sel);
+    if (!root) return;
+    const btn = root.querySelector('button') || root;
+    btn.click();
+  };
   document.addEventListener('click', (ev) => {
-    const item = ev.target && ev.target.closest && ev.target.closest('.okf-recent-item');
+    const t = ev.target;
+    if (!t || !t.closest) return;
+    const del = t.closest('.okf-recent-del');
+    if (del) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const id = del.getAttribute('data-id') || '';
+      if (!id) return;
+      if (!window.confirm('Delete this chat?')) return;
+      window.__okfPendingDelete = id;
+      clickGradio('#okf-delete-one-btn');
+      return;
+    }
+    if (t.closest('.okf-recent-check')) return;
+    const item = t.closest('.okf-recent-item');
     if (!item) return;
-    pick(item.getAttribute('data-choice') || '');
+    setBox('#okf-conv-pick', item.getAttribute('data-choice') || '');
   });
 }
 """
@@ -489,6 +634,7 @@ def _pack_result(
     answer = result.get("answer") or ""
     sources = result.get("sources") or []
     images = result.get("images") or []
+    tables = result.get("tables") or []
     cache_tag = result.get("cache") or "miss"
     new_id = result.get("conversation_id") or conversation_id
     mode = str(result.get("query_mode") or result.get("mode") or "qa")
@@ -506,6 +652,7 @@ def _pack_result(
     chat_text = _format_assistant_message(
         answer,
         images=images,
+        tables=tables,
         sources=sources,
         mode=mode,
         confidence=confidence,
@@ -586,11 +733,26 @@ def load_conversation(choice: str | None):
                 evidence = m.evidence or {}
                 images = evidence.get("images") or []
                 sources = evidence.get("sources") or []
+                tables = evidence.get("tables") or []
+                # Rehydrate HTML from asset when only metadata was persisted
+                if tables and not any(t.get("html") or t.get("markdown") for t in tables):
+                    try:
+                        from app.tables import load_table_asset, table_presentation
+
+                        hydrated = []
+                        for t in tables:
+                            ap = t.get("asset_path")
+                            rec = load_table_asset(ap) if ap else None
+                            hydrated.append(table_presentation(rec) if rec else t)
+                        tables = hydrated
+                    except Exception:  # noqa: BLE001
+                        pass
                 mode = str(evidence.get("query_mode") or evidence.get("mode") or "")
                 conf = str(evidence.get("confidence") or "")
                 chat_text = _format_assistant_message(
                     content,
                     images=images,
+                    tables=tables,
                     sources=sources,
                     mode=mode,
                     confidence=conf,
@@ -616,14 +778,65 @@ def load_conversation(choice: str | None):
     )
 
 
-def delete_conversation(conversation_id: str | None):
-    if conversation_id:
-        init_db()
-        with get_session() as session:
-            c = session.get(Conversation, conversation_id)
-            if c:
-                session.delete(c)
-    return new_chat()
+def _keep_chat_outputs(
+    current_id: str | None, status: str = ""
+) -> tuple[Any, ...]:
+    """Refresh Recents only; leave the open chat pane unchanged."""
+    return (
+        gr.update(),
+        current_id,
+        gr.update(),
+        *_refresh_history_ui(current_id),
+        gr.update(),
+        gr.update(),
+        gr.update(),
+        gr.update(),
+        status,
+    )
+
+
+def delete_one_by_id(target_id: str | None, current_id: str | None):
+    """Delete a single chat from the Recents × control."""
+    from app.conversations import delete_conversation_ids
+
+    cid = (target_id or "").strip()
+    if not cid:
+        return (*_keep_chat_outputs(current_id), "")
+    result = delete_conversation_ids([cid], user_id=USER_ID)
+    n = int(result.get("count") or 0)
+    status = "Chat deleted." if n else "Chat already removed."
+    if current_id and current_id == cid:
+        return (*_empty_chat_outputs(status), "")
+    return (*_keep_chat_outputs(current_id, status), "")
+
+
+def delete_selected_conversations(
+    selected_csv: str | None, current_id: str | None
+):
+    """Delete chats checked in the Recents list."""
+    from app.conversations import delete_conversation_ids
+
+    ids = [p.strip() for p in (selected_csv or "").split(",") if p.strip()]
+    if not ids:
+        return (
+            *_keep_chat_outputs(current_id, "Select one or more chats first."),
+            "",
+        )
+    result = delete_conversation_ids(ids, user_id=USER_ID)
+    n = int(result.get("count") or 0)
+    status = f"Deleted {n} chat{'s' if n != 1 else ''}."
+    if current_id and current_id in set(result.get("deleted") or []):
+        return (*_empty_chat_outputs(status), "")
+    return (*_keep_chat_outputs(current_id, status), "")
+
+
+def delete_all_chats():
+    """Delete every chat for this user."""
+    from app.conversations import delete_all_conversations
+
+    result = delete_all_conversations(user_id=USER_ID)
+    n = int(result.get("count") or 0)
+    return (*_empty_chat_outputs(f"Deleted all chats ({n})."), "")
 
 
 def respond(
@@ -792,12 +1005,41 @@ def build_demo() -> gr.Blocks:
                     elem_id="okf-conv-pick",
                     lines=1,
                 )
-                delete_btn = gr.Button(
-                    "Delete chat",
-                    variant="secondary",
-                    size="sm",
-                    elem_id="okf-delete-chat",
+                selected_ids = gr.Textbox(
+                    value="",
+                    label="selected",
+                    show_label=False,
+                    elem_id="okf-selected-ids",
+                    lines=1,
                 )
+                # Stash target for per-row × ; value is supplied by button js from
+                # window.__okfPendingDelete (DOM setBox → .change is unreliable).
+                delete_one = gr.Textbox(
+                    value="",
+                    label="delete_one",
+                    show_label=False,
+                    elem_id="okf-delete-one",
+                    lines=1,
+                )
+                # Must stay in the DOM (visible=True) so Recents JS can .click() it;
+                # visually hidden via #okf-delete-one-btn CSS above.
+                delete_one_btn = gr.Button(
+                    "Confirm delete one",
+                    elem_id="okf-delete-one-btn",
+                )
+                with gr.Row(elem_classes=["okf-hist-toolbar"]):
+                    delete_selected_btn = gr.Button(
+                        "Delete selected",
+                        variant="secondary",
+                        size="sm",
+                        elem_id="okf-delete-selected",
+                    )
+                    delete_all_btn = gr.Button(
+                        "Delete all",
+                        variant="secondary",
+                        size="sm",
+                        elem_id="okf-delete-all",
+                    )
                 gr.HTML(
                     f"<div class='brand-sub'>"
                     f"Model: {html.escape(str(cfg.get('chat_model') or ''))}<br/>"
@@ -861,10 +1103,39 @@ def build_demo() -> gr.Blocks:
         ]
 
         new_btn.click(new_chat, outputs=chat_outputs, api_name=False)
-        delete_btn.click(
-            delete_conversation,
-            inputs=[conversation_id],
-            outputs=chat_outputs,
+        delete_one_btn.click(
+            delete_one_by_id,
+            inputs=[delete_one, conversation_id],
+            outputs=[*chat_outputs, delete_one],
+            js="(_cur, cid) => [window.__okfPendingDelete || '', cid]",
+            api_name=False,
+        )
+        delete_selected_btn.click(
+            delete_selected_conversations,
+            inputs=[selected_ids, conversation_id],
+            outputs=[*chat_outputs, selected_ids],
+            # Read checks from the live DOM — don't trust the hidden textbox sync.
+            js="""(_sel, cid) => {
+              const ids = Array.from(document.querySelectorAll('.okf-recent-check:checked'))
+                .map((el) => el.getAttribute('data-id') || '')
+                .filter(Boolean);
+              if (!ids.length) {
+                alert('Select one or more chats first.');
+                return false;
+              }
+              if (!confirm('Delete ' + ids.length + ' selected chat' + (ids.length === 1 ? '' : 's') + '?')) {
+                return false;
+              }
+              return [ids.join(','), cid];
+            }""",
+            api_name=False,
+        )
+        delete_all_btn.click(
+            delete_all_chats,
+            inputs=[],
+            outputs=[*chat_outputs, selected_ids],
+            # No State inputs — Gradio 4 js + gr.State is a common cancel/no-op footgun.
+            js="() => confirm('Delete ALL chat history? This cannot be undone.')",
             api_name=False,
         )
         conv_pick.change(

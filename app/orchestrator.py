@@ -14,11 +14,14 @@ from app.db.session import get_session, init_db
 from app.chat import AMBIGUITY_RULE, _detect_ambiguous_topics
 from app.faithful import (
     build_faithful_answer,
+    infer_figure_meta_from_text_hits,
     load_okf_images_for_pages,
     looks_like_procedure,
+    overlay_figure_labels_from_okf,
     query_wants_procedure,
     select_focused_hits,
 )
+from app.image_relevance import select_relevant_images, select_relevant_tables
 from app.logger import get_logger
 from app.models_registry import get_model_registry
 from app.query_modes import (
@@ -29,15 +32,20 @@ from app.query_modes import (
 )
 from app.retrieval import (
     expand_contiguous_text,
+    extract_entity_phrase,
     fetch_images_for_pages,
     heuristic_rerank,
     hybrid_retrieve,
+    is_identity_query,
     is_literature_query,
     looks_like_author_bio,
+    looks_like_question_bank,
     prefer_chapter_source,
     prefer_pipeline_chunks,
+    query_reprinted_in_body,
     strip_author_bio_spans,
 )
+from app.tables import load_table_asset, table_presentation
 from app.utils import load_config, okf_bundle_dir
 
 logger = get_logger(__name__)
@@ -46,9 +54,9 @@ SYSTEM_PROMPT_TEMPLATE = """You are an enterprise knowledge assistant. Answer us
 
 RULES:
 1. Answer ONLY from CONTEXT; never substitute general or plausible-sounding knowledge.
-2. Preserve markdown tables EXACTLY.
+2. Preserve markdown tables EXACTLY. When CONTEXT includes a structured table, quote cell values with their headers; never invent rows.
 3. Every context passage is pre-tagged with its citation. Copy citation tags verbatim when used.
-4. RELATED IMAGES are evidence. Only reference an image when it belongs to the same source/page as used text. Include image_path as a markdown image. Never invent images.
+4. RELATED IMAGES are optional evidence. Cite/include an image ONLY when it is directly needed to answer (same source/page and matching figure/caption). If none are relevant, omit images entirely. Never invent images.
 5. Refuse with exactly "Not found in approved OKF bundle" ONLY when CONTEXT has no passage that supports the question. If CONTEXT describes the facts (even without using the question's wording), you MUST answer.
 6. For list / discuss / qualities / "remarkable" / "exceptional" questions: synthesize a clear structured answer (short intro + numbered points + brief conclusion) that is fully entailed by CONTEXT. Do not refuse merely because the document does not already print a numbered list.
 7. Prefer a ChatGPT-style grounded answer: organize facts from CONTEXT; quote sparingly; do not dump the entire passage unless the user asks for the exact text. Prefer prose narrative pages over contents/ice-breaker worksheets when both appear.
@@ -71,7 +79,8 @@ CONTEXT:
 _LIT_EXPAND_RE = re.compile(
     r"(?i)\b(story|passage|qualities|exceptional|remarkable|discuss|list the|"
     r"in the (?:story|passage|text)|astrologer|town hall|narrator|writer|"
-    r"self-esteem|inferiority|solapur|hostel mess|convent)\b"
+    r"self-esteem|inferiority|solapur|hostel mess|convent|"
+    r"drowned|panic|vivid)\b"
 )
 _STORY_SUMMARY_RE = re.compile(
     r"(?i)\b(story|passage|essay|chapter|lesson|poem|prose|unit)\b|"
@@ -111,6 +120,78 @@ def _build_context(hits: list[dict[str, Any]], max_chars: int) -> str:
         parts.append(block)
         used += len(block)
     return "".join(parts)
+
+
+def _collect_tables_from_hits(
+    text_hits: list[dict[str, Any]],
+    *,
+    limit: int = 4,
+) -> list[dict[str, Any]]:
+    """Load structured table assets referenced by retrieved chunks."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for h in text_hits:
+        coords = h.get("source_coordinates") or {}
+        if isinstance(coords, str):
+            coords = {}
+        paths: list[str] = []
+        ap = str(coords.get("asset_path") or coords.get("table_path") or "").strip()
+        if ap:
+            paths.append(ap)
+        # OKF / Milvus payloads may carry table_path at top level
+        for key in ("table_path", "asset_path"):
+            v = str(h.get(key) or "").strip()
+            if v:
+                paths.append(v)
+        # Infer from associated_table_ids + body markdown when path missing
+        body = str(h.get("body") or "")
+        m = re.search(r"assets/tables/[^\s`]+?\.json", body)
+        if m:
+            paths.append(m.group(0))
+        is_table = str(h.get("type") or h.get("chunk_type") or "").lower() == "table"
+        for p in paths:
+            if p in seen:
+                continue
+            rec = load_table_asset(p)
+            if not rec:
+                continue
+            seen.add(p)
+            out.append(table_presentation(rec))
+            if len(out) >= limit:
+                return out
+        # Synthesize presentation from markdown table chunk when no JSON asset
+        if is_table and body.strip().startswith("|") and not paths:
+            key = f"md:{h.get('page')}:{body[:80]}"
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(
+                {
+                    "table_id": None,
+                    "source": h.get("source"),
+                    "page": h.get("page"),
+                    "markdown": body,
+                    "html": None,
+                    "asset_path": None,
+                    "confidence": "medium",
+                }
+            )
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def _append_tables_to_answer(answer: str, tables: list[dict[str, Any]]) -> str:
+    if not tables:
+        return answer
+    parts = [answer.rstrip(), "", "### Retrieved tables"]
+    for t in tables:
+        cite = f"{t.get('source') or ''} page {t.get('page')}".strip()
+        parts.append(f"\n**{cite}**\n")
+        md = str(t.get("markdown") or "").strip()
+        if md:
+            parts.append(md)
+    return "\n".join(parts).strip()
 
 
 def _build_images_context(images: list[dict[str, Any]]) -> str:
@@ -328,6 +409,56 @@ def _build_evidence_map(
     return evidence_map
 
 
+def _select_answer_sources(
+    text_hits: list[dict[str, Any]],
+    *,
+    answer: str,
+    query: str,
+    limit: int = 3,
+) -> list[dict[str, Any]]:
+    """
+    Prefer sources that actually support the answer (cited pages / entity hits),
+    not merely dense rank-1 worksheet tables.
+    """
+    if not text_hits:
+        return []
+    answer_l = (answer or "").lower()
+    entity = extract_entity_phrase(query or "")
+    cited_pages: set[int] = set()
+    for m in re.finditer(r"(?i)\bpage[:\s]+(\d+)\b", answer or ""):
+        cited_pages.add(int(m.group(1)))
+
+    def _support_score(h: dict[str, Any]) -> tuple:
+        page = int(h.get("page") or 0)
+        body = str(h.get("body") or "").lower()
+        ctype = str(h.get("type") or "").lower()
+        cited = 0 if page in cited_pages else 1
+        entity_hit = 0
+        if entity:
+            compact = re.sub(r"[\s.]+", " ", body)
+            if entity in compact or all(
+                p in body for p in entity.split() if len(p) >= 3
+            ):
+                entity_hit = 0
+            else:
+                entity_hit = 1
+        table_pen = 1 if ctype == "table" and not re.search(r"(?i)\btable\b", query or "") else 0
+        return (cited, entity_hit, table_pen, page)
+
+    ranked = sorted(text_hits, key=_support_score)
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    for h in ranked:
+        key = (str(h.get("source") or ""), int(h.get("page") or 0))
+        if key in seen or not key[0]:
+            continue
+        seen.add(key)
+        out.append({k: h.get(k) for k in h if k != "vector"})
+        if len(out) >= limit:
+            break
+    return out or [{k: text_hits[0].get(k) for k in text_hits[0] if k != "vector"}]
+
+
 def rag_answer(
     query: str,
     *,
@@ -357,17 +488,20 @@ def rag_answer(
     retrieved = hybrid_retrieve(
         query, top_k=top_k, history=history, access_scopes=access_scopes
     )
+    search_q = str(retrieved.get("search_query") or query or "")
     text_hits = prefer_pipeline_chunks(
-        heuristic_rerank(
-            retrieved["text_hits"],
-            query=str(retrieved.get("search_query") or query or ""),
-        )
+        heuristic_rerank(retrieved["text_hits"], query=search_q)
     )
     # Chapter-scoped literature asks must stay on the titled source + page band
     # (a textbook PDF also holds Constitution / TOC / other units).
     text_hits = prefer_chapter_source(text_hits, query)
 
     lit_qa = query_mode == "qa" and is_literature_query(query or "")
+    identity_qa = query_mode == "qa" and is_identity_query(query or "")
+    entity_phrase = extract_entity_phrase(query or "")
+    # Re-assert entity-aware ranking after chapter scoping (which can reshuffle).
+    if identity_qa or entity_phrase:
+        text_hits = heuristic_rerank(text_hits, query=query)
     _exact_probe = bool(
         re.search(
             r"(?i)\b(exact rank|exact number|how many|which (?:iit )?campus|"
@@ -376,7 +510,8 @@ def rag_answer(
         )
     )
     # Exact campus/year probes must not be answered from author-bio sidebars.
-    if lit_qa and _exact_probe and text_hits:
+    # Identity asks ("who is X?") intentionally WANT those bio sidebars.
+    if lit_qa and _exact_probe and text_hits and not identity_qa:
         narrative_only = [
             h for h in text_hits if not looks_like_author_bio(str(h.get("body") or ""))
         ]
@@ -428,14 +563,79 @@ def rag_answer(
                 if focused:
                     text_hits = focused + others
 
+    def _is_qbank_hit(h: dict[str, Any]) -> bool:
+        body = str(h.get("body") or "")
+        return looks_like_question_bank(body, query) or query_reprinted_in_body(body, query)
+
+    # Prefer story/prose hits over end-of-chapter question banks that often
+    # contain the user's question verbatim (e.g. Deep Water "Understanding the text").
+    narrative_rescue = False
+    narrative_pool: list[dict[str, Any]] = []
+    if text_hits:
+        narrative_hits = [h for h in text_hits if not _is_qbank_hit(h)]
+        qbank_hits = [h for h in text_hits if _is_qbank_hit(h)]
+        if qbank_hits:
+            narrative_rescue = True
+            # Expand around the exercise page so earlier story pages enter the pool.
+            seed = qbank_hits[:1]
+            expanded = expand_contiguous_text(seed, window=4)
+            seen_keys: set[tuple[str, int, str]] = set()
+            merged: list[dict[str, Any]] = []
+            for h in list(expanded) + list(text_hits):
+                key = (
+                    str(h.get("source") or ""),
+                    int(h.get("page") or 0),
+                    str(h.get("body") or "")[:80],
+                )
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                merged.append(h)
+            text_hits = merged
+            narrative_hits = [h for h in text_hits if not _is_qbank_hit(h)]
+            qbank_hits = [h for h in text_hits if _is_qbank_hit(h)]
+            if narrative_hits:
+                narrative_pool = list(narrative_hits)
+                text_hits = narrative_hits + qbank_hits
+                best_source = str(text_hits[0].get("source") or best_source)
+                allowed_sources = {best_source} if best_source else allowed_sources
+            elif qbank_hits and not narrative_hits:
+                text_hits = expand_contiguous_text(qbank_hits, window=4)
+                narrative_hits = [h for h in text_hits if not _is_qbank_hit(h)]
+                if narrative_hits:
+                    narrative_pool = list(narrative_hits)
+                    text_hits = narrative_hits + qbank_hits
+                    best_source = str(text_hits[0].get("source") or best_source)
+                    allowed_sources = {best_source} if best_source else allowed_sources
+
+    # Textbook Q reprinted on an exercise page: force narrative CONTEXT for LLM.
+    if narrative_rescue and narrative_pool and not lit_qa and not identity_qa:
+        focused_narr = select_focused_hits(narrative_pool, query, max_pages=3)
+        if focused_narr:
+            text_hits = expand_contiguous_text(focused_narr, window=1)
+            narr_only = [h for h in text_hits if not _is_qbank_hit(h)]
+            if narr_only:
+                text_hits = select_focused_hits(narr_only, query, max_pages=3)
+                narrative_pool = list(narr_only)
+            best_source = str(text_hits[0].get("source") or best_source) if text_hits else best_source
+            allowed_sources = {best_source} if best_source else allowed_sources
+
     # Focused faithful assembly: best page only (optional small window).
-    # Skip for literature prose — multi-page narrative CONTEXT is required.
+    # Skip for literature prose and identity/"who is" asks — those need the
+    # bio or multi-page narrative CONTEXT, not a single worksheet page.
     use_faithful = (
         bool(cfg.get("document_faithful_answers", True))
         and bool(text_hits)
         and query_mode in {"procedure", "qa"}
         and not lit_qa
+        and not identity_qa
+        and not narrative_rescue
     )
+    # Never reconstruct textbook question banks as "procedure" answers.
+    if use_faithful and text_hits:
+        probe = select_focused_hits(text_hits, query, max_pages=1)
+        if probe and _is_qbank_hit(probe[0]):
+            use_faithful = False
     if use_faithful:
         win = int(cfg.get("faithful_page_window", 0))
         max_pages = int(cfg.get("faithful_max_pages", 1))
@@ -449,18 +649,31 @@ def rag_answer(
         if win > 0:
             text_hits = expand_contiguous_text(text_hits, window=win)
             text_hits = select_focused_hits(text_hits, query, max_pages=max(1, max_pages))
-        pages = sorted({int(h.get("page") or 0) for h in text_hits if int(h.get("page") or 0) > 0})
-        images = fetch_images_for_pages(best_source, pages, limit=faithful_max)
-        if not images:
-            images = load_okf_images_for_pages(best_source, pages)
-        else:
-            seen = {str(i.get("image_path") or "") for i in images}
-            for extra in load_okf_images_for_pages(best_source, pages):
-                ip = str(extra.get("image_path") or "")
-                if ip and ip not in seen:
-                    images.append(extra)
-                    seen.add(ip)
-    else:
+        # If focus still landed on a question bank, fall back to LLM with narrative CONTEXT
+        if text_hits and _is_qbank_hit(text_hits[0]):
+            use_faithful = False
+            text_hits = expand_contiguous_text(text_hits, window=4)
+            narrative_hits = [h for h in text_hits if not _is_qbank_hit(h)]
+            if narrative_hits:
+                narrative_pool = list(narrative_hits)
+                text_hits = select_focused_hits(narrative_hits, query, max_pages=3)
+        if use_faithful:
+            pages = sorted(
+                {int(h.get("page") or 0) for h in text_hits if int(h.get("page") or 0) > 0}
+            )
+            images = fetch_images_for_pages(best_source, pages, limit=faithful_max)
+            if not images:
+                images = load_okf_images_for_pages(best_source, pages)
+            else:
+                # Fill missing labels/captions from OKF, but do not dump every page figure
+                # into the answer until relevance gating runs.
+                seen = {str(i.get("image_path") or "") for i in images}
+                for extra in load_okf_images_for_pages(best_source, pages):
+                    ip = str(extra.get("image_path") or "")
+                    if ip and ip not in seen:
+                        images.append(extra)
+                        seen.add(ip)
+    if not use_faithful:
         images = [
             img
             for img in (retrieved.get("expanded_images") or [])
@@ -480,6 +693,19 @@ def rag_answer(
         images = images[:max_images]
 
     images = [i for i in images if str(i.get("source") or "") in allowed_sources or not allowed_sources]
+    # Recover Fig. labels/captions from page text when Milvus captions are generic.
+    images = overlay_figure_labels_from_okf(images)
+    images = infer_figure_meta_from_text_hits(images, text_hits)
+    # Candidate pool for LLM/VLM: only images with a real query/page/label link.
+    # Final display list is gated again after the answer is produced.
+    candidate_images = select_relevant_images(
+        images,
+        query=query,
+        text_hits=text_hits,
+        answer="",
+        tables=None,
+        max_images=max_images,
+    )
 
     # Prefer reconstruction for procedures
     faithful = None
@@ -503,17 +729,17 @@ def rag_answer(
 
     if faithful and faithful.get("answer"):
         answer = str(faithful["answer"])
-        images = list(faithful.get("images") or images)
+        images = list(faithful.get("images") or [])
         steps = list(faithful.get("steps") or [])
         answer_mode = "document_faithful"
         images_interleaved = True
         query_mode = "procedure"
     else:
         context = _build_context(text_hits, max_chars)
-        images_context = _build_images_context(images[:max_images])
+        images_context = _build_images_context(candidate_images)
         # Skip VLM on faithful path; for LLM path respect config (default off recommended)
         vlm_context = _vlm_interpret(
-            images, query, int(cfg.get("answer_vlm_max_images", 2))
+            candidate_images, query, int(cfg.get("answer_vlm_max_images", 2))
         )
 
         ambiguity_rule = ""
@@ -547,21 +773,34 @@ def rag_answer(
         answer = _chat(messages)
         answer_mode = query_mode
         # Local models sometimes refuse even when CONTEXT clearly supports a
-        # list/discuss question — one grounded retry with an explicit synthesis ask.
+        # list/discuss / who-is question — one grounded retry with an explicit ask.
         if (
             text_hits
             and query_mode == "qa"
             and not _exact_probe
             and "not found in approved okf bundle" in (answer or "").lower()
-            and (_LIT_EXPAND_RE.search(query or "") or lit_qa)
+            and (
+                _LIT_EXPAND_RE.search(query or "")
+                or lit_qa
+                or identity_qa
+                or narrative_rescue
+            )
         ):
-            # Only retry when CONTEXT likely holds a narrative needle for the ask
+            # Only retry when CONTEXT likely holds a narrative / entity needle
             ctx_blob = " ".join(str(h.get("body") or "") for h in text_hits).lower()
             from app.retrieval import extract_quoted_phrases
 
             quotes = extract_quoted_phrases(query)
-            has_needle = (not quotes) or any(qp in ctx_blob for qp in quotes)
-            if has_needle and len(ctx_blob) > 400:
+            entity_hit = bool(entity_phrase) and (
+                entity_phrase in ctx_blob
+                or all(
+                    p in ctx_blob
+                    for p in entity_phrase.split()
+                    if len(p) >= 3
+                )
+            )
+            has_needle = entity_hit or (not quotes) or any(qp in ctx_blob for qp in quotes)
+            if has_needle and (len(ctx_blob) > 200 or entity_hit):
                 retry_messages = list(messages) + [
                     {
                         "role": "user",
@@ -575,6 +814,38 @@ def rag_answer(
                 retry = _chat(retry_messages)
                 if retry and "not found in approved okf bundle" not in retry.lower():
                     answer = retry
+        # Soft guard: exercise-page CONTEXT refused, but same-source story exists.
+        if (
+            query_mode == "qa"
+            and not _exact_probe
+            and "not found in approved okf bundle" in (answer or "").lower()
+            and narrative_pool
+        ):
+            narr_ctx = _build_context(narrative_pool, max_chars)
+            if narr_ctx and len(narr_ctx) > 200:
+                retry_system = SYSTEM_PROMPT_TEMPLATE.format(
+                    mode_addendum=mode_block,
+                    ambiguity_rule=ambiguity_rule,
+                    context=narr_ctx,
+                    images_context=images_context,
+                    vlm_context=vlm_context,
+                )
+                retry_messages = [
+                    {"role": "system", "content": retry_system},
+                    {"role": "user", "content": query},
+                    {
+                        "role": "user",
+                        "content": (
+                            "CONTEXT contains the story that answers this question. "
+                            "Using only CONTEXT, write a direct grounded answer with a "
+                            "Reference citation. Do not answer Not found."
+                        ),
+                    },
+                ]
+                retry = _chat(retry_messages)
+                if retry and "not found in approved okf bundle" not in retry.lower():
+                    answer = retry
+                    text_hits = narrative_pool
         # Same for story/passage summaries: refuse is wrong when narrative CONTEXT exists.
         if (
             text_hits
@@ -617,8 +888,32 @@ def rag_answer(
     except Exception:  # noqa: BLE001
         pass
 
+    tables = select_relevant_tables(
+        _collect_tables_from_hits(text_hits, limit=6),
+        query=query,
+        text_hits=text_hits,
+        max_tables=4,
+    )
+    # Merge candidate + answer-cited images, then gate strictly for UI display.
+    # No mandate to show images: empty is correct when nothing is relevant.
+    pool = list(images) + list(candidate_images)
+    images = select_relevant_images(
+        pool,
+        query=query,
+        text_hits=text_hits,
+        answer=answer,
+        tables=tables,
+        max_images=max_images,
+    )
     warnings = _validate_citations(answer, text_hits, images)
     evidence_map = _build_evidence_map(text_hits, images)
+    intent = str(retrieved.get("intent") or "")
+    if tables and (
+        intent == "table"
+        or re.search(r"(?i)\btable\b", query or "")
+        or any(str(h.get("type") or "").lower() == "table" for h in text_hits)
+    ):
+        answer = _append_tables_to_answer(answer, tables)
     confidence = estimate_confidence(
         answer=answer, text_hits=text_hits, warnings=warnings, mode=answer_mode
     )
@@ -628,12 +923,9 @@ def rag_answer(
 
     result = {
         "answer": answer,
-        "sources": [
-            {k: text_hits[0].get(k) for k in text_hits[0] if k != "vector"}
-        ]
-        if text_hits
-        else [],
+        "sources": _select_answer_sources(text_hits, answer=answer, query=query, limit=3),
         "images": images,
+        "tables": tables,
         "evidence_map": evidence_map,
         "steps": steps,
         "mode": answer_mode,
@@ -669,6 +961,15 @@ def rag_answer(
                         "images": [
                             {"image_path": i.get("image_path"), "page": i.get("page")}
                             for i in images
+                        ],
+                        "tables": [
+                            {
+                                "table_id": t.get("table_id"),
+                                "asset_path": t.get("asset_path"),
+                                "page": t.get("page"),
+                                "source": t.get("source"),
+                            }
+                            for t in tables
                         ],
                         "mode": answer_mode,
                         "query_mode": query_mode,

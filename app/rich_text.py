@@ -112,6 +112,77 @@ def _merge_styled_runs(
     return merged
 
 
+# "Does the NEXT block look like a new structural unit?" — positive evidence of
+# a boundary, so never merge INTO a line matching this, regardless of what
+# came before it. Covers numbered/bulleted markers (incl. Unicode bullets) and
+# procedure "STEPS TO FOLLOW" / "Step N" headings used by this corpus.
+_LIST_OR_HEADING_START_RE = re.compile(
+    r"(?i)^\s*(?:\*\*|__)?\s*"
+    r"(?:"
+    r"STEPS?\s+TO\s+FOLLOW\s*:?\s*$|"
+    r"Step\s+\d+[.:)]\s|"
+    r"\d+[.)]\s|"
+    r"[•\-\*•▪◦‣✓✔☑☐□■]\s"
+    r")"
+)
+# FAQ/issue-tracker section labels — companion to list markers above; see
+# feature-faq-section-label.md. Kept as its own named pattern so new label
+# vocabulary stays a one-line addition and stays in sync with faithful.py.
+_SECTION_LABEL_RE = re.compile(
+    r"^\s*(?:\*\*|__)?\s*(?:Issue\s+Description|Resolution\s+Process)\s*:?\s*(?:\*\*|__)?\s*$",
+    re.I,
+)
+
+# "Was the PREVIOUS block actually finished?" — positive evidence the
+# sentence/line already ended, so don't merge the next block onto it even if
+# the next block doesn't itself look like a new list/heading marker.
+# Tolerates trailing quotes/brackets/closing markdown bold after the punct.
+_SENTENCE_END_RE = re.compile(r"[.:;!?][\"'\)\]]*\s*(?:\*\*|__)?\s*$")
+# A short, fully bold/underlined span (i.e. a heading, per this file's
+# font-size heuristic that promotes large spans to bold) reads as a complete
+# unit on its own even with no trailing punctuation — e.g. "**2. Some Heading**".
+_FULLY_WRAPPED_RE = re.compile(r"^(?:\*\*|__|<u>).*(?:\*\*|__|</u>)$", re.S)
+
+
+def _prev_block_complete(prev: str) -> bool:
+    """True when the previous block looks finished (don't space-merge into it)."""
+    if not (prev or "").strip():
+        return True
+    return bool(
+        _SENTENCE_END_RE.search(prev)
+        or _FULLY_WRAPPED_RE.match(prev.strip())
+    )
+
+
+def _join_page_blocks(blocks: list[str]) -> str:
+    """
+    Join PyMuPDF text blocks into page markdown.
+
+    PyMuPDF "blocks" are a layout unit, not a paragraph. Wrapped list items and
+    mid-sentence continuations often land in separate blocks; merge those with a
+    single space. Only insert a hard paragraph break when there is positive
+    evidence of a boundary (next looks new, or previous looks finished).
+    """
+    if not blocks:
+        return ""
+    lines_out: list[str] = []
+    for block_text in blocks:
+        if not (block_text or "").strip():
+            continue
+        prev_complete = bool(lines_out) and _prev_block_complete(lines_out[-1])
+        if (
+            lines_out
+            and not _LIST_OR_HEADING_START_RE.match(block_text)
+            and not _SECTION_LABEL_RE.match(block_text)
+            and not prev_complete
+        ):
+            # Soft wrap: same sentence/list item continued in the next block.
+            lines_out[-1] = f"{lines_out[-1].rstrip()} {block_text.lstrip()}"
+        else:
+            lines_out.append(block_text)
+    return "\n\n".join(lines_out).strip()
+
+
 def page_dict_to_markdown(page: Any, *, detect_underline: bool = False) -> str:
     """Convert a PyMuPDF page to Markdown preserving bold/italic/underline/headings."""
     data = page.get_text("dict") or {}
@@ -129,7 +200,7 @@ def page_dict_to_markdown(page: Any, *, detect_underline: bool = False) -> str:
     median = sorted(sizes)[len(sizes) // 2] if sizes else 11.0
     heading_cut = median * 1.35
 
-    lines_out: list[str] = []
+    block_texts: list[str] = []
     for block in data.get("blocks") or []:
         if block.get("type") != 0:
             continue
@@ -168,8 +239,8 @@ def page_dict_to_markdown(page: Any, *, detect_underline: bool = False) -> str:
                 continue
             block_parts.append(line_text)
         if block_parts:
-            lines_out.append("\n".join(block_parts))
-    return "\n\n".join(lines_out).strip()
+            block_texts.append("\n".join(block_parts))
+    return _join_page_blocks(block_texts)
 
 
 def resolve_source_pdf(source: str) -> Path | None:

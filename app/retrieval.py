@@ -200,6 +200,48 @@ def extract_quoted_phrases(query: str) -> list[str]:
     return out
 
 
+_WHO_IS_RE = re.compile(
+    r"(?i)^\s*(?:please\s+)?(?:who\s+(?:is|was|are)|tell\s+me\s+about|"
+    r"what\s+do\s+you\s+know\s+about)\s+(.+?)(?:\?|$)"
+)
+
+
+def is_identity_query(query: str) -> bool:
+    """True for 'who is X?' / 'tell me about X' biography-style asks."""
+    return bool(_WHO_IS_RE.search((query or "").strip()))
+
+
+def extract_entity_phrase(query: str) -> str:
+    """
+    Person/work name from identity asks, e.g. 'who is William H. Davies?' →
+    'william h davies'. Used as a strong lexical needle.
+    """
+    m = _WHO_IS_RE.search((query or "").strip())
+    if not m:
+        return ""
+    raw = m.group(1).strip()
+    raw = re.sub(r"[\"'“”]", "", raw)
+    raw = re.sub(r"\s+", " ", raw).strip(" .,?!")
+    words = re.findall(r"[A-Za-z0-9']+", raw)
+    # Drop trailing filler ("the poet", "in the poem")
+    while words and words[-1].lower() in {
+        "poet",
+        "writer",
+        "author",
+        "person",
+        "man",
+        "woman",
+        "character",
+        "narrator",
+        "here",
+        "there",
+    }:
+        words.pop()
+    if len(words) < 2:
+        return ""
+    return " ".join(words).lower()
+
+
 def looks_like_narrative_prose(body: str) -> bool:
     """First-person autobiographical / essay prose (vs TOC or worksheet)."""
     low = (body or "").lower()
@@ -220,6 +262,8 @@ def looks_like_listing_page(body: str) -> bool:
     # Mixed glossary+narrative pages still carry the essay — do not treat as TOC.
     if looks_like_narrative_prose(body):
         return False
+    if looks_like_question_bank(body):
+        return True
     if any(m in low for m in _LISTING_MARKERS):
         return True
     if _looks_like_exercise(low):
@@ -243,6 +287,9 @@ def looks_like_author_bio(body: str) -> bool:
     low = (body or "").lower()
     bio = bool(
         re.search(r"\(born\s+\d{4}\)", low)
+        # Common textbook lifespan forms: (1871 to 1940) / (1871–1940) / (1871-1940)
+        or re.search(r"\(\s*\d{4}\s*(?:to|–|-|—)\s*\d{4}\s*\)", low)
+        or re.search(r"\bwas a\b.{0,40}\b(poet|writer|author|novelist|dramatist)\b", low)
         or re.search(r"\bis well known for (?:his|her) writings\b", low)
         or re.search(r"\bthis autobiographical sketch\b", low)
         or re.search(r"\bbecame a chemical engineer from iit\b", low)
@@ -572,20 +619,28 @@ def hybrid_retrieve(
 
 
 def _expand_page_images(text_hits: list[dict[str, Any]], cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collect candidate images for exact evidence pages only (no chapter sweep)."""
     from app.chat import find_related_images
 
     limit = int(cfg.get("max_images_per_answer", 4))
-    expansion = int(cfg.get("page_expansion_limit", 2))
+    # Default 0: adjacent chapter pages caused irrelevant figure dumps.
+    expansion = int(cfg.get("page_expansion_limit", 0))
     collected: list[dict[str, Any]] = []
     seen: set[str] = set()
     for h in text_hits:
         source = str(h.get("source") or "")
         page = int(h.get("page") or 0)
-        if not source:
+        if not source or page <= 0:
             continue
         for delta in range(-expansion, expansion + 1):
-            imgs = find_related_images(source, page + delta, limit=5)
+            target = page + delta
+            if target <= 0:
+                continue
+            imgs = find_related_images(source, target, limit=5)
             for img in imgs:
+                # Keep only the requested page — ignore proximity bleed from Milvus filter
+                if int(img.get("page") or 0) != target:
+                    continue
                 ip = str(img.get("image_path") or "")
                 if ip and ip not in seen:
                     seen.add(ip)
@@ -611,7 +666,75 @@ _EXERCISE_MARKERS = (
     "fill in the blanks",
     "match the following",
     "guess the meaning",
+    "understanding the text",
+    "talking about the text",
+    "think as you read",
+    "thinking about the text",
+    "thinking about language",
+    "working with words",
 )
+
+
+def _normalize_for_reprint(text: str) -> str:
+    """Lowercase alnum+spaces only — for verbatim exercise-question matching."""
+    cleaned = re.sub(r"[^\w\s]", " ", (text or "").lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def query_reprinted_in_body(body: str, query: str) -> bool:
+    """
+    True when the user's question appears nearly verbatim in a multi-question
+    exercise chunk (textbook reprints the ask on the Q page).
+    """
+    nq = _normalize_for_reprint(query)
+    if len(nq) < 20:
+        return False
+    nb = _normalize_for_reprint(body)
+    if nq not in nb:
+        return False
+    return (body or "").count("?") >= 2
+
+
+def looks_like_question_bank(body: str, query: str = "") -> bool:
+    """
+    Textbook end-of-chapter question lists (not narrative / not real procedures).
+
+    These pages often contain the user's question verbatim and must not be
+    preferred over the story pages that actually answer it.
+    """
+    text = body or ""
+    low = text.lower()
+    if any(
+        m in low
+        for m in (
+            "understanding the text",
+            "talking about the text",
+            "think as you read",
+            "thinking about the text",
+            "thinking about language",
+            "working with words",
+            "things to do",
+        )
+    ):
+        return True
+    # Same-line numbered questions ending in ?
+    numbered_questions = len(re.findall(r"(?m)^\s*\**\d+[.)]\s+\S.+\?", text))
+    if numbered_questions >= 2:
+        return True
+    # Margin / wrapped questions: number on one line, "?" on the next
+    numbered_heads = len(re.findall(r"(?m)^\s*\**\d+[.)]\s+\S", text))
+    qmarks = text.count("?")
+    if numbered_heads >= 2 and qmarks >= 2:
+        return True
+    # Dense interrogative exercise block without long narrative sentences
+    if qmarks >= 3 and len(text) < 1800 and numbered_questions >= 1:
+        return True
+    if qmarks >= 3 and len(text) < 1800 and numbered_heads >= 1:
+        return True
+    # Verbatim reprint of the user's ask on an exercise page
+    if query and query_reprinted_in_body(text, query):
+        return True
+    return False
 
 # Listing / chrome pages that mention a title without carrying the narrative.
 _LISTING_MARKERS = (
@@ -702,6 +825,20 @@ _QUERY_STOP = frozenset(
         "points",
         "important",
         "key",
+        # Exam-stem chrome — these flood lexical scores on unrelated anthology
+        # pages and bury distinctive needles (e.g. Douglas / panic / drowned).
+        "make",
+        "clear",
+        "reader",
+        "sense",
+        "describe",
+        "details",
+        "detail",
+        "made",
+        "description",
+        "almost",
+        "him",
+        "her",
     }
 )
 
@@ -724,6 +861,8 @@ _TERM_SYNONYMS: dict[str, tuple[str, ...]] = {
     "insulted": ("insulting", "humiliated", "humiliation"),
     "personality": ("determination", "self-esteem", "fight back"),
     "background": ("convent", "educated"),
+    "drowned": ("drowning", "drown"),
+    "panic": ("panicky", "terror", "frightened"),
 }
 
 
@@ -742,6 +881,10 @@ def _expanded_query_terms(query: str) -> list[str]:
         if qp not in seen:
             seen.add(qp)
             out.append(qp)
+    entity = extract_entity_phrase(query)
+    if entity and entity not in seen:
+        seen.add(entity)
+        out.append(entity)
     phrase = extract_title_phrase(query)
     # Keep full title phrase so lexical LIKE can match "why we travel"
     # even when individual words (why/we) are stopwords.
@@ -846,6 +989,8 @@ def lexical_retrieve(
                     "chunk_id": chunk.id,
                     "document_id": chunk.document_id,
                     "associated_image_ids": list(chunk.associated_image_ids or []),
+                    "associated_table_ids": list(chunk.associated_table_ids or []),
+                    "source_coordinates": dict(chunk.source_coordinates or {}),
                     "content_hash": chunk.content_hash or "",
                     "access_scope": doc.access_scope or "internal",
                     "distance": float(lex),  # higher is better for IP-style sort
@@ -900,22 +1045,99 @@ def heuristic_rerank(
     Dense retrieval often prefers worksheet/exercise pages that mention the same
     entity (e.g. \"astrologer\") over the narrative sentence that holds the fact.
     Boost chunks that contain distinctive query terms; demote exercise chrome.
+
+    Tables are preferred ONLY when the ask is table-oriented; otherwise table
+    worksheets (\"who said…\") must not outrank person/bio prose hits.
     """
     terms = _expanded_query_terms(query)
     title_phrase = extract_title_phrase(query)
+    entity = extract_entity_phrase(query)
+    identity = is_identity_query(query)
+    wants_table = bool(
+        re.search(r"(?i)\b(table|tabular|chart|row|column|cells?)\b", query or "")
+    ) or classify_intent(query) == QueryIntent.TABLE
 
     def score(h: dict[str, Any]) -> tuple:
         body = str(h.get("body") or "")
         title = str(h.get("title") or "")
         blob = f"{title}\n{body}".lower()
-        is_table = 0 if str(h.get("type") or "") == "table" else 1
+        ctype = str(h.get("type") or h.get("chunk_type") or "").lower()
+        is_table_chunk = ctype == "table" or blob.lstrip().startswith("|")
+        # Prefer tables only for table asks; otherwise demote them hard.
+        if wants_table:
+            table_rank = 0 if is_table_chunk else 1
+        else:
+            table_rank = 1 if is_table_chunk else 0
         lex, _hits_n = _lexical_score(blob, terms)
         if h.get("lexical_score") is not None:
             try:
                 lex = max(lex, float(h.get("lexical_score") or 0.0))
             except (TypeError, ValueError):
                 pass
+        # Full entity name (e.g. "william h davies") is decisive for who-is asks
+        if entity:
+            # Tolerate missing middle initial / punctuation variants
+            compact_entity = re.sub(r"\s+", " ", entity)
+            compact_blob = re.sub(r"[.\s]+", " ", blob)
+            if compact_entity in compact_blob or entity.replace(" ", "") in re.sub(
+                r"[\s.]+", "", blob
+            ):
+                lex += 20.0
+            else:
+                # Partial: require surname+given when both present in blob
+                parts = [p for p in entity.split() if len(p) > 1]
+                if len(parts) >= 2 and all(p in blob for p in parts if len(p) >= 3):
+                    lex += 10.0
+        # Character / person names in open asks ("How does Douglas…") — not only who-is.
+        # Skip sentence-initial verbs and other non-name capitals.
+        _name_skip = {
+            "describe",
+            "discuss",
+            "explain",
+            "list",
+            "write",
+            "read",
+            "how",
+            "what",
+            "when",
+            "where",
+            "which",
+            "why",
+            "who",
+            "the",
+            "this",
+            "that",
+            "with",
+            "from",
+            "about",
+            "after",
+            "before",
+            "during",
+            "chapter",
+            "lesson",
+            "unit",
+            "poem",
+            "story",
+            "passage",
+            "essay",
+        }
+        for m in re.finditer(r"\b([A-Z][a-z]{2,})\b", query or ""):
+            name = m.group(1).lower()
+            if name in _QUERY_STOP or name in _name_skip:
+                continue
+            if re.search(rf"\b{re.escape(name)}\b", blob):
+                lex += 16.0
+        if identity and looks_like_author_bio(body):
+            lex += 8.0
+        elif looks_like_author_bio(body):
+            # Name hits on "About the author" must not beat the story passage
+            # for asks like "How does Douglas make clear… panic… drowned".
+            lex -= 14.0
         listing = 0
+        # TOC / contents that merely name the person must not beat the bio page
+        if identity and looks_like_listing_page(body):
+            listing = 1
+            lex -= 12.0
         # Exact title hit (e.g. "Why we Travel") outranks summary-writing exercises
         if title_phrase and title_phrase in blob:
             lex += 12.0
@@ -932,11 +1154,17 @@ def heuristic_rerank(
                 lex += 4.0
         # Mixed glossary+narrative pages (e.g. Why we Travel p.85) carry
         # "Guess the meaning" chrome; do not bury strong lexical needles.
-        exercise = 1 if (_looks_like_exercise(blob) and lex < 4.0) else 0
+        qbank = looks_like_question_bank(body, query)
+        if qbank or (query and query_reprinted_in_body(body, query)):
+            listing = 1
+            lex -= 24.0
+            qbank = True
+        exercise = 1 if ((_looks_like_exercise(blob) or qbank) and lex < 4.0) else 0
         low_info = 1 if len(body.strip()) < 300 and body.strip().endswith("?") else 0
         dist = float(h.get("distance") or 0.0)
-        # Sort: tables first, non-listing, non-exercise, non-low-info, higher lex, higher distance
-        return (is_table, listing, exercise, low_info, -lex, -dist)
+        # Sort: table preference (conditional), then listing/exercise penalties,
+        # then higher lexical score, then dense distance.
+        return (table_rank, listing, exercise, low_info, -lex, -dist)
 
     return sorted(text_hits, key=score)
 

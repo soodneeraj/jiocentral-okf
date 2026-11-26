@@ -139,3 +139,13 @@ def associate_images_to_chunks(
     for c in chunks:
         c.associated_image_ids = list(page_image_ids.get(c.page_number, []))
     return chunks
+
+
+def associate_tables_to_chunks(
+    chunks: list[ChunkDraft],
+    page_table_ids: dict[int, list[str]],
+) -> list[ChunkDraft]:
+    """Attach same-page table asset IDs to chunks (mirrors image association)."""
+    for c in chunks:
+        c.associated_table_ids = list(page_table_ids.get(c.page_number, []))
+    return chunks

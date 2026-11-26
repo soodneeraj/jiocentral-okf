@@ -12,7 +12,19 @@ from PIL import Image
 
 from app.assets import pixmap_to_pil, register_image
 from app.image_chrome import chrome_skip_reason
-from app.chunking import associate_images_to_chunks, chunk_table_markdown, link_chunks, pack_paragraphs
+from app.chunking import (
+    associate_images_to_chunks,
+    associate_tables_to_chunks,
+    chunk_table_markdown,
+    link_chunks,
+    pack_paragraphs,
+)
+from app.tables import (
+    extract_tables_from_page,
+    link_continued_tables,
+    persist_table_asset,
+    searchable_table_text,
+)
 from app.classification import (
     DocumentType,
     PageType,
@@ -231,6 +243,8 @@ class PageAwareIngestor:
 
                 page_types: list[PageType] = []
                 page_image_occ_ids: dict[int, list[str]] = {}
+                page_table_ids: dict[int, list[str]] = {}
+                tables_by_page: dict[int, list[dict[str, Any]]] = {}
                 hash_pages: dict[str, set[int]] = {}
                 # Pass 1: classify + collect image hashes for HF detection
                 page_meta: list[dict[str, Any]] = []
@@ -553,19 +567,105 @@ class PageAwareIngestor:
                             except Exception as exc:  # noqa: BLE001
                                 errors.append(f"image:{exc}")
 
+                        # Tables — extend pipeline; never fail the whole page on extract errors
+                        table_status = "empty"
+                        try:
+                            page_tables = extract_tables_from_page(
+                                page,
+                                doc_name=doc_name,
+                                source=pdf_name,
+                                page_number=page_no,
+                            )
+                            tables_by_page[page_no] = page_tables
+                            for trec in page_tables:
+                                path = persist_table_asset(trec, doc_name=doc_name)
+                                rel = str(trec.get("asset_path") or "")
+                                tid = str(trec.get("table_id") or "")
+                                page_table_ids.setdefault(page_no, []).append(tid)
+                                md = str(trec.get("markdown") or "")
+                                title = (
+                                    f"Table p{page_no} "
+                                    f"#{int(trec.get('table_index') or 0) + 1} - {doc_name}"
+                                )
+                                search_body = searchable_table_text(trec)
+                                table_chunks = chunk_table_markdown(
+                                    md or search_body,
+                                    page_number=page_no,
+                                    title=title,
+                                    max_chars=3000,
+                                )
+                                for tc in table_chunks:
+                                    tc.associated_table_ids = [tid]
+                                    tc.source_coordinates = {
+                                        "table_id": tid,
+                                        "asset_path": rel,
+                                        "bbox": trec.get("bbox") or {},
+                                        "row_count": trec.get("row_count"),
+                                        "column_count": trec.get("column_count"),
+                                        "confidence": trec.get("confidence"),
+                                    }
+                                chunks_for_page.extend(table_chunks)
+                                content_count += 1
+                                body = (
+                                    f"# {title}\n\n"
+                                    f"{md}\n\n"
+                                    f"## Machine Readable\n\n"
+                                    f"JSON asset: `{rel}`\n"
+                                    f"table_id: `{tid}`\n"
+                                    f"Page mapping: source=`{pdf_name}` page=`{page_no}`\n"
+                                )
+                                meta = {
+                                    "type": "table",
+                                    "title": title,
+                                    "source": pdf_name,
+                                    "source_loc": f"page:{page_no}",
+                                    "tags": ["table", doc_name, f"page-{page_no}"],
+                                    "business_unit": "general",
+                                    "owner": "system",
+                                    "related": [],
+                                    "created": "",
+                                    "confidentiality": "internal",
+                                    "version": version,
+                                    "section": "",
+                                    "table_id": tid,
+                                    "table_path": rel,
+                                    "page": page_no,
+                                    "row_count": trec.get("row_count"),
+                                    "column_count": trec.get("column_count"),
+                                }
+                                from datetime import date
+
+                                meta["created"] = str(date.today())
+                                tbl_path = (
+                                    out_dir
+                                    / f"table_p{page_no}_{int(trec.get('table_index') or 0)}.md"
+                                )
+                                ensure_parent(tbl_path)
+                                tbl_path.write_text(_render_okf(meta, body), encoding="utf-8")
+                            table_status = "ok" if page_tables else "empty"
+                        except Exception as exc:  # noqa: BLE001
+                            errors.append(f"table:{exc}")
+                            table_status = "failed"
+                            logger.warning(
+                                "Table extraction failed %s p%s: %s", pdf_name, page_no, exc
+                            )
+
                         update_page(
                             session,
                             document.id,
                             page_no,
                             image_extraction_status="ok",
                             duplicate_detection_status="ok",
-                            table_extraction_status="n/a",
+                            table_extraction_status=table_status,
                             diagram_analysis_status="n/a",
                         )
 
-                        # Associate images and persist chunks
+                        # Associate images/tables and persist chunks
                         chunks_for_page = associate_images_to_chunks(
                             chunks_for_page, page_image_occ_ids
+                        )
+                        chunks_for_page = associate_tables_to_chunks(
+                            chunks_for_page, page_table_ids
                         )
                         page_chunk_ids: list[str] = []
                         for draft in chunks_for_page:
@@ -598,15 +698,25 @@ class PageAwareIngestor:
                             body = draft.text[:8000]
                             if len(body.strip()) <= 20:
                                 body = body + f"\n\n(Extracted from {pdf_name}, page {page_no})"
+                            is_table_chunk = draft.chunk_type == "table"
                             meta = {
-                                "type": "document",
-                                "title": body.replace("\n", " ").strip()[:80],
+                                "type": "table" if is_table_chunk else "document",
+                                "title": (
+                                    draft.section_heading
+                                    or body.replace("\n", " ").strip()[:80]
+                                ),
                                 "source": pdf_name,
                                 "source_loc": f"page:{page_no}",
-                                "tags": ["text", draft.chunk_type, doc_name, f"page-{page_no}"],
+                                "tags": [
+                                    "table" if is_table_chunk else "text",
+                                    draft.chunk_type,
+                                    doc_name,
+                                    f"page-{page_no}",
+                                ],
                                 "business_unit": "general",
                                 "owner": "system",
-                                "related": draft.associated_image_ids,
+                                "related": list(draft.associated_image_ids or [])
+                                + list(draft.associated_table_ids or []),
                                 "created": "",
                                 "confidentiality": "internal",
                                 "version": version,
@@ -615,10 +725,16 @@ class PageAwareIngestor:
                                 "document_id": document.id,
                                 "content_hash": draft.content_hash,
                             }
+                            coords = draft.source_coordinates or {}
+                            if is_table_chunk:
+                                meta["table_id"] = coords.get("table_id")
+                                meta["table_path"] = coords.get("asset_path")
+                                meta["page"] = page_no
                             from datetime import date
 
                             meta["created"] = str(date.today())
-                            okf_path = out_dir / f"text_p{page_no}_{text_hash}.md"
+                            prefix = "table" if is_table_chunk else "text"
+                            okf_path = out_dir / f"{prefix}_p{page_no}_{text_hash}.md"
                             ensure_parent(okf_path)
                             okf_path.write_text(_render_okf(meta, body), encoding="utf-8")
                             rec.okf_path = str(okf_path.relative_to(okf_bundle_dir())).replace("\\", "/")
@@ -668,14 +784,25 @@ class PageAwareIngestor:
                             error=str(exc),
                         )
 
+                # Multi-page table continuity (header match across adjacent pages)
+                try:
+                    link_continued_tables(tables_by_page)
+                    for _p, trecs in tables_by_page.items():
+                        for trec in trecs:
+                            if trec.get("spans_pages") or trec.get("continued_from"):
+                                persist_table_asset(trec, doc_name=doc_name)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Table continuity linking failed for %s: %s", pdf_name, exc)
+
                 report = build_completeness_report(session, document)
                 create_index_file(okf_bundle_dir())
                 logger.info(
-                    "Pipeline ingest %s complete=%s pages=%s type=%s",
+                    "Pipeline ingest %s complete=%s pages=%s type=%s tables=%s",
                     pdf_name,
                     report.get("complete"),
                     page_count,
                     document.document_type,
+                    sum(len(v) for v in tables_by_page.values()),
                 )
                 return {
                     "document_id": document.id,

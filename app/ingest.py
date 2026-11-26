@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import shutil
 from datetime import date
@@ -235,17 +236,25 @@ class EnterpriseOKFIngestor:
     def _extract_tables(
         self, doc: Any, doc_name: str, pdf_name: str, version: str, out_dir: Path
     ) -> int:
+        """Docling path: persist structured JSON under assets/tables/<doc>/."""
+        from app.tables import build_table_record, persist_table_asset
+
         count = 0
         tables = getattr(doc, "tables", None) or []
         for idx, table in enumerate(tables):
             try:
                 page_no = _item_page_no(table)
                 md_table = ""
-                json_records = "[]"
+                raw_rows: list[list[Any]] = []
                 try:
                     df = table.export_to_dataframe()
                     md_table = df.to_markdown(index=False)
-                    json_records = df.to_json(orient="records")
+                    # Preserve headers + rows (not records-only)
+                    headers = [str(c) for c in list(df.columns)]
+                    raw_rows = [headers] + [
+                        [("" if v is None else str(v)) for v in row]
+                        for row in df.itertuples(index=False, name=None)
+                    ]
                 except Exception:  # noqa: BLE001
                     try:
                         md_table = table.export_to_markdown()
@@ -255,16 +264,36 @@ class EnterpriseOKFIngestor:
                         )
                         md_table = ""
 
-                sidecar = tables_dir() / f"{doc_name}_table_{idx}.json"
-                ensure_parent(sidecar)
-                sidecar.write_text(json_records or "[]", encoding="utf-8")
-                rel_sidecar = f"assets/tables/{sidecar.name}"
+                if not raw_rows and md_table:
+                    # Fallback: treat markdown lines as opaque single-column rows
+                    raw_rows = [[ln] for ln in md_table.splitlines() if ln.strip()]
+
+                rec = build_table_record(
+                    doc_name=doc_name,
+                    source=pdf_name,
+                    page_number=page_no,
+                    table_index=idx,
+                    raw_rows=raw_rows or [[md_table]],
+                    extraction_method="docling",
+                )
+                if md_table and not rec.get("markdown"):
+                    rec["markdown"] = md_table
+                persist_table_asset(rec, doc_name=doc_name)
+                rel_sidecar = str(rec.get("asset_path") or "")
+
+                # Legacy flat sidecar name retained for older tooling
+                legacy = tables_dir() / f"{doc_name}_table_{idx}.json"
+                ensure_parent(legacy)
+                legacy.write_text(
+                    json.dumps(rec, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
 
                 body = (
                     f"# Table {idx} - {doc_name}\n\n"
-                    f"{md_table}\n\n"
+                    f"{rec.get('markdown') or md_table}\n\n"
                     f"## Machine Readable\n\n"
-                    f"JSON sidecar: `{rel_sidecar}`\n"
+                    f"JSON asset: `{rel_sidecar}`\n"
+                    f"table_id: `{rec.get('table_id')}`\n"
                 )
                 meta = self._base_meta(
                     ctype="table",
@@ -275,6 +304,9 @@ class EnterpriseOKFIngestor:
                     version=version,
                     section="",
                 )
+                meta["table_id"] = rec.get("table_id")
+                meta["table_path"] = rel_sidecar
+                meta["page"] = page_no
                 out_path = out_dir / f"table_p{page_no}_{idx}.md"
                 self._write_concept(out_path, meta, body)
                 count += 1
@@ -612,6 +644,9 @@ class EnterpriseOKFIngestor:
             img.unlink(missing_ok=True)
         for tbl in tables_dir().glob(f"{doc_name}_table_*.json"):
             tbl.unlink(missing_ok=True)
+        doc_tbl = tables_dir() / doc_name
+        if doc_tbl.is_dir():
+            shutil.rmtree(doc_tbl, ignore_errors=True)
 
     def _extract_text_pymupdf(
         self, pdf_path: Path, doc_name: str, pdf_name: str, version: str, out_dir: Path

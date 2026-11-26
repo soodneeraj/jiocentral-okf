@@ -9,9 +9,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from app.index import delete_by_document_id, delete_by_source, index_okf
+from app.index import clear_all_collections, delete_by_document_id, delete_by_source, index_okf
 from app.logger import get_logger
 from app.utils import (
+    assets_registry_dir,
     concepts_dir,
     images_dir,
     okf_bundle_dir,
@@ -20,6 +21,9 @@ from app.utils import (
 )
 
 logger = get_logger(__name__)
+
+# Exact phrase required by POST /admin/purge-all (UI prompts the operator to type it).
+PURGE_ALL_CONFIRM_PHRASE = "DELETE ALL DOCUMENTS"
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._\- ()\[\]]+")
 
@@ -65,9 +69,33 @@ def _unlink_glob(root: Path, pattern: str) -> list[str]:
             if path.is_file():
                 path.unlink(missing_ok=True)
                 removed.append(str(path.relative_to(okf_bundle_dir())))
+            elif path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+                removed.append(str(path))
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to remove %s: %s", path, exc)
     return removed
+
+
+def _clear_dir_keep_gitkeep(root: Path) -> dict[str, int]:
+    """Delete all files/subdirs under *root* except ``.gitkeep``."""
+    files = 0
+    dirs = 0
+    if not root.exists():
+        return {"files": 0, "dirs": 0}
+    for path in list(root.iterdir()):
+        if path.name == ".gitkeep":
+            continue
+        try:
+            if path.is_file():
+                path.unlink(missing_ok=True)
+                files += 1
+            elif path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+                dirs += 1
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to clear %s: %s", path, exc)
+    return {"files": files, "dirs": dirs}
 
 
 def _purge_orphaned_assets(session: Any, asset_ids: set[str]) -> dict[str, Any]:
@@ -104,9 +132,10 @@ def _purge_orphaned_assets(session: Any, asset_ids: set[str]) -> dict[str, Any]:
 
 def purge_source_pdf(filename: str) -> dict[str, Any]:
     """
-    Remove a source PDF and every persistent reference:
-    source_pdfs file, OKF concepts/images/tables, Milvus rows, SQLite metadata,
-    and orphaned image registry assets.
+    Purge indexed/derived data for a PDF — NEVER deletes files under source_pdfs/.
+
+    Removes: OKF concepts/images/tables, image registry orphans, Milvus rows,
+    SQLite document metadata, and related Elasticsearch cache entries.
     """
     with _job_lock:
         if _job_status.get("state") == "running":
@@ -129,7 +158,9 @@ def purge_source_pdf(filename: str) -> dict[str, Any]:
         "ok": True,
         "filename": name,
         "stem": stem,
+        # source_pdfs/ is intentionally never deleted
         "pdf_removed": False,
+        "pdf_preserved": src_path.is_file(),
         "concepts_removed": False,
         "images_removed": [],
         "tables_removed": [],
@@ -206,21 +237,26 @@ def purge_source_pdf(filename: str) -> dict[str, Any]:
         report["concepts_removed"] = not concept_dir.exists()
 
     report["images_removed"] = _unlink_glob(images_dir(), f"{stem}_*")
-    report["tables_removed"] = _unlink_glob(tables_dir(), f"{stem}_*")
+    # Legacy flat table sidecars + per-document table folders
+    removed_tbl = _unlink_glob(tables_dir(), f"{stem}_*")
+    doc_tbl_dir = tables_dir() / stem
+    if doc_tbl_dir.is_dir():
+        shutil.rmtree(doc_tbl_dir, ignore_errors=True)
+        removed_tbl.append(str(doc_tbl_dir))
+    report["tables_removed"] = removed_tbl
 
-    if src_path.exists():
-        try:
-            src_path.unlink()
-            report["pdf_removed"] = True
-        except Exception as exc:  # noqa: BLE001
-            report["ok"] = False
-            report["detail"] = f"Failed to delete PDF file: {exc}"
-            logger.warning("Failed to delete %s: %s", src_path, exc)
-    else:
-        report["pdf_removed"] = False
-        if not report["documents"] and not report["concepts_removed"]:
-            report["ok"] = False
-            report["detail"] = f"PDF not found: {name}"
+    # source_pdfs/ is never deleted — only derived indexes/artifacts above.
+    report["pdf_removed"] = False
+    report["pdf_preserved"] = src_path.is_file()
+    if (
+        not report["documents"]
+        and not report["concepts_removed"]
+        and not report["images_removed"]
+        and not report["tables_removed"]
+        and not report["pdf_preserved"]
+    ):
+        report["ok"] = False
+        report["detail"] = f"No PDF or indexed data found for: {name}"
 
     # --- Best-effort ES cache purge for answers citing this source ---
     try:
@@ -255,6 +291,162 @@ def purge_source_pdf(filename: str) -> dict[str, Any]:
         report["es_cache_deleted"] = 0
 
     logger.info("Purged source PDF %s → %s", name, report)
+    return report
+
+
+def _list_db_pdf_names() -> list[str]:
+    """PDF filenames known to the metadata DB (may lack a source_pdfs file)."""
+    try:
+        from app.db.models import Document
+        from app.db.session import get_session, init_db
+
+        init_db()
+        names: list[str] = []
+        with get_session() as session:
+            for d in session.query(Document).all():
+                fn = str(d.original_filename or "").strip()
+                if fn.lower().endswith(".pdf"):
+                    names.append(Path(fn).name)
+                elif d.name:
+                    # Fall back to stem.pdf when original_filename is odd
+                    names.append(f"{Path(str(d.name)).stem}.pdf")
+        return names
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("list db pdf names failed: %s", exc)
+        return []
+
+
+def wipe_remaining_document_artifacts() -> dict[str, Any]:
+    """
+    After per-PDF purge, remove any leftover OKF/DB/Milvus document artifacts
+    (orphaned concept folders, tables, images, registry, empty collections).
+    """
+    report: dict[str, Any] = {
+        "concepts": {},
+        "images": {},
+        "tables": {},
+        "registry": {},
+        "db": {"documents": 0, "image_assets": 0},
+        "milvus": {},
+        "es_cache": 0,
+    }
+
+    report["concepts"] = _clear_dir_keep_gitkeep(concepts_dir())
+    report["images"] = _clear_dir_keep_gitkeep(images_dir())
+    report["tables"] = _clear_dir_keep_gitkeep(tables_dir())
+    report["registry"] = _clear_dir_keep_gitkeep(assets_registry_dir())
+    # Nested registry hash folders
+    reg = assets_registry_dir()
+    if reg.exists():
+        for sub in list(reg.iterdir()):
+            if sub.is_dir() and sub.name != ".gitkeep":
+                shutil.rmtree(sub, ignore_errors=True)
+                report["registry"]["dirs"] = int(report["registry"].get("dirs") or 0) + 1
+
+    try:
+        from app.db.models import Document, ImageAsset
+        from app.db.session import get_session, init_db
+
+        init_db()
+        with get_session() as session:
+            docs = session.query(Document).all()
+            for d in docs:
+                session.delete(d)
+                report["db"]["documents"] += 1
+            session.flush()
+            # Occurrences cascade from documents; assets may remain orphaned
+            assets = session.query(ImageAsset).all()
+            for a in assets:
+                session.delete(a)
+                report["db"]["image_assets"] += 1
+            session.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("DB wipe failed")
+        report["db"]["error"] = str(exc)
+
+    try:
+        report["milvus"] = clear_all_collections()
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Milvus wipe failed")
+        report["milvus"] = {"error": str(exc)}
+
+    try:
+        from app.cache_es import get_es_client
+        from app.utils import load_config
+
+        cfg = load_config()
+        if cfg.get("elasticsearch_cache_enabled", True):
+            client = get_es_client()
+            if client is not None:
+                index = cfg.get("elasticsearch_cache_index") or "okf_qa_cache"
+                if client.indices.exists(index=index):
+                    client.delete_by_query(
+                        index=index,
+                        body={"query": {"match_all": {}}},
+                        refresh=True,
+                        conflicts="proceed",
+                    )
+                    report["es_cache"] = "cleared"
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("ES full cache clear skipped: %s", exc)
+
+    return report
+
+
+def purge_all_documents(*, confirm: str) -> dict[str, Any]:
+    """
+    Purge all indexed/derived document data for every known PDF.
+
+    NEVER deletes files under source_pdfs/. Clears OKF concepts/images/tables/
+    registry, Milvus collections, metadata DB document rows, and ES cache.
+
+    Requires the exact confirmation phrase ``PURGE_ALL_CONFIRM_PHRASE``.
+    """
+    phrase = (confirm or "").strip()
+    if phrase != PURGE_ALL_CONFIRM_PHRASE:
+        return {
+            "ok": False,
+            "detail": (
+                "Confirmation required. After user approval, send "
+                f'confirm="{PURGE_ALL_CONFIRM_PHRASE}".'
+            ),
+            "required_confirm": PURGE_ALL_CONFIRM_PHRASE,
+        }
+
+    with _job_lock:
+        if _job_status.get("state") == "running":
+            return {
+                "ok": False,
+                "detail": "Cannot purge while an admin ingest/index job is running.",
+            }
+
+    pdf_names = sorted(
+        {
+            *(p["name"] for p in list_source_pdfs()),
+            *_list_db_pdf_names(),
+        }
+    )
+    per_file: list[dict[str, Any]] = []
+    for name in pdf_names:
+        per_file.append(purge_source_pdf(name))
+
+    sweep = wipe_remaining_document_artifacts()
+    report = {
+        "ok": True,
+        "confirm": PURGE_ALL_CONFIRM_PHRASE,
+        "pdf_count": len(pdf_names),
+        "pdfs": pdf_names,
+        "per_file": per_file,
+        "sweep": sweep,
+    }
+    logger.info(
+        "Purged ALL documents (%d PDF(s)) → concepts=%s images=%s tables=%s milvus=%s",
+        len(pdf_names),
+        sweep.get("concepts"),
+        sweep.get("images"),
+        sweep.get("tables"),
+        sweep.get("milvus"),
+    )
     return report
 
 

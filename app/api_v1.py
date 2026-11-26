@@ -351,17 +351,37 @@ def get_conversation(
         }
 
 
+class DeleteConversationsRequest(BaseModel):
+    """Bulk delete: pass conversation_ids and/or delete_all=true."""
+
+    conversation_ids: list[str] = Field(default_factory=list)
+    delete_all: bool = False
+
+
+@router.post("/chat/conversations/delete")
+def delete_conversations_bulk(
+    body: DeleteConversationsRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    from app.conversations import delete_all_conversations, delete_conversation_ids
+
+    uid = str(user.get("username") or "anonymous")
+    if body.delete_all:
+        return delete_all_conversations(user_id=uid)
+    return delete_conversation_ids(body.conversation_ids, user_id=uid)
+
+
 @router.delete("/chat/conversations/{conversation_id}")
 def delete_conversation(
     conversation_id: str, user: dict[str, Any] = Depends(get_current_user)
 ) -> dict[str, Any]:
-    init_db()
-    with get_session() as session:
-        c = session.get(Conversation, conversation_id)
-        if not c:
-            raise HTTPException(status_code=404, detail="Conversation not found")
-        session.delete(c)
-    return {"deleted": conversation_id}
+    from app.conversations import delete_conversation_ids
+
+    uid = str(user.get("username") or "anonymous")
+    result = delete_conversation_ids([conversation_id], user_id=uid)
+    if result["count"] == 0:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return {"deleted": conversation_id, **result}
 
 
 # ----------------------------- evidence / images -------------------------

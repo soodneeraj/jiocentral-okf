@@ -49,7 +49,7 @@ RULES:
 1. Answer ONLY from CONTEXT; never substitute general or plausible-sounding knowledge. An invented-but-reasonable answer is a worse failure than refusing.
 2. Preserve markdown tables EXACTLY; if a table lists items, use exactly those items, never a generic substitute list.
 3. Every context passage is pre-tagged with its own citation. When you use a passage, copy that passage's own citation tag verbatim. Never literally print the words "source", "source_loc", or "section" as field-name text.
-4. RELATED IMAGES are page-mapped evidence. Only reference an image when it belongs to the same source/page as the text you used. Include its image_path as a markdown image. Never invent images. Never use header/footer/watermark images.
+4. RELATED IMAGES are optional evidence. Only reference an image when it belongs to the same source/page as the text you used AND is needed for the answer. If none are relevant, omit images. Never invent images. Never use header/footer/watermark images.
 5. If context only contains the question itself, or doesn't contain the specific answer, respond exactly "Not found in approved OKF bundle" — never guess.
 6. When a single passage directly answers the question (e.g. an FAQ entry), quote it word-for-word in full — no paraphrasing, shortening, or dropping sentences. Summarizing across passages is only for genuine multi-passage synthesis.
 7. Conversation history is for pronoun/reference resolution ONLY, never a source of facts — every factual claim must still come from CONTEXT.

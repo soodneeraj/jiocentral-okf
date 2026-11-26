@@ -28,6 +28,9 @@ okf-bundle/_index.md
 # Ollama model cache (docker-compose volume)
 ollama_models/
 
+# Voice model cache (Faster-Whisper / Indic Tiny TTS downloads)
+data/voice_models/
+
 # Frontend build
 frontend/node_modules/
 frontend/dist/

@@ -7,8 +7,11 @@ ollama_url: http://localhost:11434
 
 text_collection: jcrag_text_chunks
 image_collection: jcrag_image_chunks
-page_proximity_range: 1
-max_images_per_answer: 8
+page_proximity_range: 0
+max_images_per_answer: 4
+# Only attach images with a concrete query/page/figure/table link (empty is OK)
+require_image_relevance: true
+image_relevance_min_score: 1.0
 
 # Local Ollama models (Google Gemma 4 for chat/vision; nomic for embeddings)
 embedding_model: nomic-embed-text:latest
@@ -85,7 +88,8 @@ retrieval_overfetch_factor: 4
 # SQL keyword recall for textbook paraphrase questions dense embeddings miss
 lexical_retrieve_enabled: true
 max_context_chars: 24000
-page_expansion_limit: 2
+# 0 = exact evidence pages only (avoid neighboring chapter figure dumps)
+page_expansion_limit: 0
 query_intent_enabled: true
 
 # Answer-time VLM (slow on 8GB VRAM — keep false unless needed)
@@ -113,3 +117,58 @@ admin_api_key: ""
 # Worker / observability
 ingest_queue_enabled: true
 metrics_enabled: true
+
+# Voice interaction (STT + TTS layered on existing chat/RAG — does not replace chat_model)
+voice:
+  enabled: true
+  # Prefer background warm (false) so API starts immediately; set true to block until ready
+  warm_on_startup: false
+  default_language: en-IN
+  max_concurrent_inferences: 1
+  retain_audio: false
+  streaming:
+    enabled: true
+    audio_chunk_duration_ms: 500
+    max_buffer_seconds: 10
+  stt:
+    enabled: true
+    provider: faster_whisper
+    model: small
+    device: cpu
+    compute_type: int8
+    cpu_threads: 4
+    vad_enabled: true
+    language: en
+    max_audio_duration_seconds: 120
+    max_audio_size_mb: 25
+  tts:
+    enabled: true
+    provider: indic_tiny_tts
+    model: sulabhkatiyar/indic-tiny-tts-english
+    backend: onnx
+    language: en-IN
+    speaker: female
+    sample_rate: 24000
+    audio_format: wav
+    cpu_threads: 4
+    max_text_length: 5000
+    speed: 1.0
+  chat:
+    use_existing_chat_service: true
+  languages:
+    en-IN:
+      enabled: true
+      display_name: Indian English
+      stt: true
+      tts: true
+      chat: true
+      rag: true
+      status: tested
+    hi-IN:
+      enabled: false
+      display_name: Hindi
+      stt: false
+      tts: false
+      chat: false
+      rag: false
+      status: planned

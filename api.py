@@ -11,8 +11,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.admin import (
+    PURGE_ALL_CONFIRM_PHRASE,
     get_job_status,
     list_source_pdfs,
+    purge_all_documents,
     purge_source_pdf,
     save_uploaded_pdfs,
     start_pipeline,
@@ -26,6 +28,7 @@ from app.logger import get_logger
 from app.models_registry import get_model_registry
 from app.services.worker import get_worker
 from app.utils import PROJECT_ROOT, images_dir, load_config, okf_bundle_dir
+from app.voice.api import router as voice_router
 
 logger = get_logger(__name__)
 
@@ -38,15 +41,42 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.include_router(api_v1_router)
+app.include_router(voice_router)
 
 
 @app.on_event("startup")
-def _on_startup() -> None:
+async def _on_startup() -> None:
+    import asyncio
+
     init_db()
     get_worker()
+    try:
+        from app.voice.lifecycle import get_voice_runtime
+        from app.voice.settings import voice_cfg, voice_enabled
+
+        if voice_enabled():
+            # Do NOT warm Faster-Whisper from a raw threading.Thread on Windows —
+            # CTranslate2 can access-violation (0xC0000005). Use the event-loop
+            # thread pool instead, or lazy-load on the first STT request.
+            if bool(voice_cfg().get("warm_on_startup")):
+
+                async def _warm_voice() -> None:
+                    try:
+                        await asyncio.to_thread(get_voice_runtime().warm)
+                        logger.info("Voice models warmed")
+                    except Exception as warm_exc:  # noqa: BLE001
+                        logger.warning("Voice warm failed: %s", warm_exc)
+
+                asyncio.create_task(_warm_voice())
+                logger.info("Voice enabled (warming models via asyncio.to_thread)")
+            else:
+                logger.info("Voice enabled (lazy model load on first STT/TTS request)")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Voice startup hook skipped: %s", exc)
     logger.info("API startup complete (DB + worker)")
 
-_ADMIN_PAGE = (PROJECT_ROOT / "app" / "admin_page.html").read_text(encoding="utf-8")
+def _admin_page_html() -> str:
+    return (PROJECT_ROOT / "app" / "admin_page.html").read_text(encoding="utf-8")
 
 
 def _as_bool(value: Any) -> bool:
@@ -257,7 +287,7 @@ def index(background_tasks: BackgroundTasks) -> dict[str, Any]:
 @app.get("/admin", response_class=HTMLResponse)
 def admin_page() -> str:
     """Browser admin console for uploading PDFs into the RAG pipeline."""
-    return _ADMIN_PAGE
+    return _admin_page_html()
 
 
 @app.get("/admin/pdfs")
@@ -266,11 +296,38 @@ def admin_list_pdfs() -> dict[str, Any]:
 
 
 @app.delete("/admin/pdfs/{filename:path}")
-def admin_delete_pdf(filename: str) -> dict[str, Any]:
-    """Delete a source PDF and purge all persistent references."""
+def admin_delete_pdf(filename: str, confirm: bool = False) -> dict[str, Any]:
+    """
+    Purge indexed data for a PDF (OKF/Milvus/ES/DB). Never deletes source_pdfs/.
+    Requires confirm=true after operator approval.
+    """
+    if not confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="User confirmation required. Retry with ?confirm=true after the operator approves.",
+        )
     result = purge_source_pdf(filename)
     if not result.get("ok"):
         raise HTTPException(status_code=400, detail=result.get("detail") or "Delete failed")
+    return result
+
+
+class PurgeAllRequest(BaseModel):
+    confirm: str = Field(
+        ...,
+        description=f'Exact phrase "{PURGE_ALL_CONFIRM_PHRASE}" after user confirmation',
+    )
+
+
+@app.post("/admin/purge-all")
+def admin_purge_all(req: PurgeAllRequest) -> dict[str, Any]:
+    """
+    Purge all indexed document data (OKF, images, tables, Milvus, ES, DB).
+    Never deletes files under source_pdfs/. Requires exact confirmation phrase.
+    """
+    result = purge_all_documents(confirm=req.confirm)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("detail") or "Purge failed")
     return result
 
 

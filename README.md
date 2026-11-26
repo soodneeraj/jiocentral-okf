@@ -67,7 +67,13 @@ python ui.py
 
 API: http://localhost:8000  
 UI:  http://localhost:7860  
+React chat: http://localhost:8000/app/  
 Health: `GET /health`
+
+### Voice (optional)
+
+Mic + TTS in the React UI. Requires FFmpeg on `PATH` and voice deps from `requirements.txt`.
+See [docs/voice.md](docs/voice.md). Config: `voice:` in `config.yaml` (uses existing `chat_model` / RAG; does not change embeddings).
 
 ## Docker
 

@@ -11,6 +11,8 @@ export default defineConfig({
       "/static": "http://127.0.0.1:8000",
       "/chat": "http://127.0.0.1:8000",
       "/health": "http://127.0.0.1:8000",
+      // Admin console lives on FastAPI (api.py), not the Vite SPA
+      "/admin": "http://127.0.0.1:8000",
     },
   },
 });

@@ -184,6 +184,34 @@ def delete_by_source(source: str) -> dict[str, int]:
     return deleted
 
 
+def clear_all_collections() -> dict[str, Any]:
+    """
+    Drop and recreate empty text/image Milvus collections.
+
+    Used by admin purge-all so no leftover document vectors remain.
+    """
+    cfg = load_config()
+    client = get_milvus_client()
+    dim = int(cfg.get("embedding_dim") or 768)
+    metric = str(cfg.get("milvus_metric") or "IP")
+    report: dict[str, Any] = {"text": False, "image": False}
+    for key, label in (
+        ("text_collection", "text"),
+        ("image_collection", "image"),
+    ):
+        name = str(cfg.get(key) or "")
+        if not name:
+            continue
+        try:
+            _ensure_collection(client, name, dim, metric, recreate=True)
+            report[label] = True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("clear_all_collections failed on %s: %s", name, exc)
+            report[label] = False
+            report[f"{label}_error"] = str(exc)
+    return report
+
+
 def _iter_concept_files() -> list[Path]:
     """Yield concept files with text/table docs before figures.
 

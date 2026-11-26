@@ -118,7 +118,15 @@
     <section class="card">
       <strong>PDFs in source_pdfs/</strong>
       <p class="sub" style="margin:0.35rem 0 0;">
-        Delete removes the PDF and all references (OKF concepts/images, Milvus, metadata DB).
+        <code>source_pdfs/</code> is <em>never</em> deleted. Delete only clears indexed data:
+        OKF concepts/images/tables, Milvus vectors, Elasticsearch cache, and metadata DB rows.
+        Confirmation is always required.
+      </p>
+      <div style="margin: 0.75rem 0 0.25rem;">
+        <button type="button" class="danger" id="purgeAllBtn">Delete all documents…</button>
+      </div>
+      <p class="sub" style="margin:0.35rem 0 0;">
+        Delete all clears leftover OKF/registry artifacts and empties Milvus — PDFs stay on disk.
       </p>
       <table>
         <thead><tr><th>Name</th><th>Size (KB)</th><th>Modified</th><th></th></tr></thead>
@@ -182,23 +190,34 @@
       }
     }
 
+    const PURGE_ALL_PHRASE = "DELETE ALL DOCUMENTS";
+
     async function deletePdf(name) {
       if (!name) return;
       const ok = window.confirm(
-        `Delete "${name}"?\n\nThis permanently removes the PDF and all indexed references (OKF, Milvus, metadata).`
+        `Purge indexed data for "${name}"?\n\nThis permanently removes:\n` +
+        `• OKF concepts, images, and tables\n` +
+        `• Milvus text/image vectors\n` +
+        `• Elasticsearch cache entries for this source\n` +
+        `• metadata DB rows\n\n` +
+        `The PDF in source_pdfs/ is kept.\nThis cannot be undone.`
       );
       if (!ok) return;
       try {
-        const res = await fetch("/admin/pdfs/" + encodeURIComponent(name), { method: "DELETE" });
+        const res = await fetch(
+          "/admin/pdfs/" + encodeURIComponent(name) + "?confirm=true",
+          { method: "DELETE" }
+        );
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           setMsg((data && (data.detail || data.message)) ? JSON.stringify(data) : "Delete failed", false);
         } else {
           setMsg(
-            "Deleted " + name +
-            "\nPDF: " + (data.pdf_removed ? "removed" : "missing") +
+            "Purged indexed data for " + name +
+            "\nPDF preserved: " + (data.pdf_preserved ? "yes" : "no file on disk") +
             " | concepts: " + (data.concepts_removed ? "removed" : "n/a") +
             " | images: " + ((data.images_removed || []).length) +
+            " | tables: " + ((data.tables_removed || []).length) +
             " | milvus text/image: " + ((data.milvus || {}).text || 0) + "/" + ((data.milvus || {}).image || 0) +
             " | db docs: " + (((data.db || {}).documents) || 0)
           );
@@ -206,6 +225,57 @@
         await refresh();
       } catch (err) {
         setMsg(String(err), false);
+      }
+    }
+
+    async function purgeAllDocuments() {
+      const first = window.confirm(
+        "Purge ALL indexed document data?\n\n" +
+        "This permanently removes:\n" +
+        "• OKF concepts, images, tables, image registry\n" +
+        "• Milvus collections (emptied)\n" +
+        "• Elasticsearch Q&A cache\n" +
+        "• metadata DB document rows\n\n" +
+        "PDFs in source_pdfs/ are NEVER deleted.\n" +
+        "Chat history is kept. This cannot be undone."
+      );
+      if (!first) return;
+      const typed = window.prompt(
+        'Type DELETE ALL DOCUMENTS (exactly) to confirm:',
+        ""
+      );
+      if (typed === null) return;
+      if (String(typed).trim() !== PURGE_ALL_PHRASE) {
+        setMsg("Purge cancelled — confirmation phrase did not match.", false);
+        return;
+      }
+      const btn = document.getElementById("purgeAllBtn");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/admin/purge-all", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ confirm: PURGE_ALL_PHRASE }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setMsg((data && data.detail) ? JSON.stringify(data.detail) : "Purge-all failed", false);
+        } else {
+          const sweep = data.sweep || {};
+          setMsg(
+            "Purged indexed data for " + (data.pdf_count || 0) + " PDF(s) (files in source_pdfs/ kept).\n" +
+            "Sweep — concepts dirs: " + ((sweep.concepts || {}).dirs || 0) +
+            ", image files: " + ((sweep.images || {}).files || 0) +
+            ", table dirs: " + ((sweep.tables || {}).dirs || 0) +
+            ", milvus reset: " + JSON.stringify(sweep.milvus || {}) +
+            ", db docs: " + (((sweep.db || {}).documents) || 0)
+          );
+        }
+        await refresh();
+      } catch (err) {
+        setMsg(String(err), false);
+      } finally {
+        btn.disabled = false;
       }
     }
 
@@ -257,6 +327,7 @@
     });
 
     document.getElementById("refreshBtn").addEventListener("click", refresh);
+    document.getElementById("purgeAllBtn").addEventListener("click", purgeAllDocuments);
     refresh();
     setInterval(refresh, 4000);
   </script>

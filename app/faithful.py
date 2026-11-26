@@ -27,6 +27,19 @@ def looks_like_procedure(text: str) -> bool:
     if not text:
         return False
     body = text.strip()
+    # Textbook question banks are numbered but are NOT procedures — answering
+    # them via document_faithful dumps the worksheet instead of the story.
+    try:
+        from app.retrieval import looks_like_question_bank
+
+        if looks_like_question_bank(body):
+            return False
+    except Exception:  # noqa: BLE001
+        if re.search(
+            r"(?i)understanding\s+the\s+text|talking\s+about\s+the\s+text",
+            body,
+        ):
+            return False
     step_hits = len(re.findall(r"(?i)\bstep\s+\d+", body))
     numbered = len(re.findall(r"(?m)^\s*\d+[.)]\s+\S", body))
     fig_hits = len(_FIG_REF_RE.findall(body))
@@ -218,15 +231,67 @@ def score_body_for_query(body: str, query: str) -> float:
                 score += 20.0
     except Exception:  # noqa: BLE001
         pass
+    # Exact textbook reprint of the ask on an exercise page must not beat the story.
+    try:
+        from app.retrieval import looks_like_question_bank, query_reprinted_in_body
+
+        if looks_like_question_bank(body, query) or query_reprinted_in_body(body, query):
+            score -= 40.0
+    except Exception:  # noqa: BLE001
+        pass
     return score
+
+
+# Family A: unambiguous procedure marker (least false-positive). Tried first.
+_STEPS_HEADING_RE = re.compile(
+    r"(?im)^(?:\s*)(?:\*\*|__|<u>|<strong>|<em>)*\s*STEPS?\s+TO\s+FOLLOW\s*:?\s*"
+    r"(?:\*\*|__|</u>|</strong>|</em>)*\s*$"
+)
+# Family B: numbered FAQ/issue heading immediately followed by "Issue Description:".
+# Titles rarely end with '.' — that exclusion stops resolution steps like
+# "1. Fix the address." from falsely pairing with the *next* block's label.
+_ISSUE_HEADING_RE = re.compile(
+    r"(?im)^[ \t]*(?:\*\*|__)?(\d+\.[ \t]+\S[^\n.]*?)[ \t]*(?:\*\*|__)?[ \t]*\n"
+    r"(?:[ \t]*\n)?"
+    r"[ \t]*(?:\*\*|__)?Issue\s+Description\s*:?\s*(?:\*\*|__)?[ \t]*$"
+)
+# Family B bare: un-numbered "Issue Description:" sub-blocks under a parent heading
+_BARE_ISSUE_DESC_RE = re.compile(
+    r"(?im)^[ \t]*(?:\*\*|__)?Issue\s+Description\s*:?\s*(?:\*\*|__)?[ \t]*$"
+)
+
+
+def _block_heading_starts(s: str) -> list[int]:
+    """
+    Offsets of recurring block-boundary headings in `s`.
+
+    Tries Family A (STEPS TO FOLLOW) first; only falls back to Family B
+    (FAQ/issue blocks) when Family A finds nothing — families are not merged.
+    """
+    steps_found = [m.start() for m in _STEPS_HEADING_RE.finditer(s)]
+    if steps_found:
+        return steps_found
+    heading_spans = [(m.start(), m.end()) for m in _ISSUE_HEADING_RE.finditer(s)]
+    bare_starts = [m.start() for m in _BARE_ISSUE_DESC_RE.finditer(s)]
+    starts = {start for start, _ in heading_spans}
+    for pos in bare_starts:
+        # Skip bare labels already covered by a numbered-heading match so the
+        # heading text stays in the crop instead of being stripped as "previous".
+        if any(hstart <= pos < hend for hstart, hend in heading_spans):
+            continue
+        starts.add(pos)
+    return sorted(starts)
 
 
 def focus_body_on_query(body: str, query: str) -> str:
     """
-    Crop a page body to the section that best answers the query.
+    Crop a page body to the single block that best answers the query.
 
-    Keeps STEPS / figure / keyword-aligned region so neighboring topics
-    from the same page (or chunk) are not dumped into the answer.
+    After retrieval picks a page/chunk, walk back from the query's best keyword
+    hit to the nearest recurring block heading (STEPS TO FOLLOW or FAQ/issue
+    "Issue Description:" family) and stop before the next unrelated block of
+    the same family — so neighboring issues on the same page are not dumped
+    into a document-faithful answer.
     """
     text = (body or "").strip()
     if not text or not (query or "").strip():
@@ -249,6 +314,12 @@ def focus_body_on_query(body: str, query: str) -> str:
         phrase_res.append(re.compile(r"(?i)drag\s+and\s+drop"))
     if "practical" in qlow and "activity" in qlow:
         phrase_res.append(re.compile(r"(?i)practical\s+activity"))
+    # Sliding bigrams/trigrams from query keywords (FAQ titles are often multi-word)
+    for n in (3, 2):
+        if len(kws) >= n:
+            for i in range(len(kws) - n + 1):
+                phrase = r"\s+".join(re.escape(k) for k in kws[i : i + n])
+                phrase_res.append(re.compile(rf"(?i)\b{phrase}\b"))
     for pre in phrase_res:
         for m in pre.finditer(text):
             candidates.append(m.start())
@@ -259,52 +330,52 @@ def focus_body_on_query(body: str, query: str) -> str:
             for m in re.finditer(rf"(?i)\b{re.escape(kw)}\b", text):
                 candidates.append(m.start())
                 break  # first hit per keyword is enough
-    else:
-        pass
 
-    # Prefer a STEPS TO FOLLOW block near the best candidate (plain or markdown-wrapped)
-    _steps_re = re.compile(
-        r"(?im)^(?:\s*)(?:\*\*|__|<u>|<strong>|<em>)*\s*STEPS?\s+TO\s+FOLLOW\s*:?\s*(?:\*\*|__|</u>|</strong>|</em>)*\s*$"
-    )
-    steps_iter = list(_steps_re.finditer(text))
+    heading_starts = _block_heading_starts(text)
     start = 0
+    start_at_heading = False
     if candidates:
         anchor = min(candidates)
-        # Walk back to nearest STEPS heading before anchor, else paragraph start
-        chosen_steps = None
-        for sm in steps_iter:
-            if sm.start() <= anchor:
-                chosen_steps = sm
+        # Walk back to nearest block heading at or before the anchor
+        chosen: int | None = None
+        for hs in heading_starts:
+            if hs <= anchor:
+                chosen = hs
             else:
                 break
-        if chosen_steps is not None:
-            start = chosen_steps.start()
+        if chosen is not None:
+            start = chosen
+            start_at_heading = True
         else:
-            # paragraph / line start before anchor
-            nl = text.rfind("\n", 0, max(0, anchor - 1))
+            # No heading before the hit — matched text continues from a prior
+            # page/chunk; start at the paragraph/line containing the anchor.
+            nl = text.rfind("\n", 0, max(0, anchor))
             start = 0 if nl < 0 else nl + 1
-            # include a bit of lead-in (up to 1 prior short paragraph)
-            prev = text.rfind("\n\n", 0, start)
-            if prev >= 0 and start - prev < 280:
-                start = prev + 2
-    elif steps_iter:
-        # No keyword hits — take first STEPS block only (still better than whole page)
-        start = steps_iter[0].start()
+            start_at_heading = False
+    elif heading_starts:
+        # No keyword hit — still better to return the first block than the whole chunk
+        start = heading_starts[0]
+        start_at_heading = True
 
-    cropped = text[start:].strip()
+    cropped = text[start:]
 
-    # Stop before the next unrelated STEPS block if present after some content
-    later_steps = list(_steps_re.finditer(cropped))
-    if len(later_steps) >= 2:
-        # Keep from first STEPS through just before the second STEPS
-        cropped = cropped[: later_steps[1].start()].strip()
+    # Stop before the next unrelated block. If we started AT a heading, that
+    # heading is match #0 in the cropped text — the real next-block boundary is
+    # match #1. If we started mid-paragraph (heading was on a previous page),
+    # the first heading found already belongs to the next unrelated block.
+    later_starts = _block_heading_starts(cropped)
+    cutoff_index = 1 if start_at_heading else 0
+    if len(later_starts) > cutoff_index:
+        cropped = cropped[: later_starts[cutoff_index]]
+
+    cropped = cropped.strip()
 
     # Drop running headers/footers noise
     cropped = re.sub(r"(?im)^Ver\.?\s*\d+(?:\.\d+)?\s*\[[^\]]*\]\s*$", "", cropped)
     cropped = re.sub(r"(?im)^\d{1,4}\s*$", "", cropped)
     cropped = re.sub(r"\n{3,}", "\n\n", cropped).strip()
 
-    # If crop somehow emptied, fall back
+    # Never return empty — fall back to the uncropped text
     return cropped or text
 
 
@@ -366,6 +437,13 @@ def select_focused_hits(
                 score += 30.0
         if listing_fn and listing_fn(body):
             score -= 12.0
+        try:
+            from app.retrieval import looks_like_question_bank, query_reprinted_in_body
+
+            if looks_like_question_bank(body, query) or query_reprinted_in_body(body, query):
+                score -= 28.0
+        except Exception:  # noqa: BLE001
+            pass
         scored.append((score, h))
     scored.sort(key=lambda t: t[0], reverse=True)
 
@@ -515,6 +593,126 @@ def overlay_figure_labels_from_okf(images: list[dict[str, Any]]) -> list[dict[st
             ):
                 row["caption"] = cap
         out.append(row)
+    return out
+
+
+_FIG_CAPTION_RE = re.compile(
+    # Handles **Fig. 2.2:** *Rhino and deer in Kaziranga National Park*
+    r"(?is)(?:\*{0,3})Fig(?:ure)?\.?\s*([\d]+(?:\.[\d]+)*)(?:\*{0,3})\s*[:.\-–—]?\s*"
+    r"(?:\*{0,3})\s*"
+    r"(?:\*([^*\n]{3,160})\*|"
+    r"([A-Za-z][^.\n]{2,160}))"
+)
+
+
+def extract_figure_captions(text: str) -> list[tuple[str, str]]:
+    """Return ordered (figure_label, caption_text) pairs from page body."""
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for m in _FIG_CAPTION_RE.finditer(text or ""):
+        label = m.group(1).strip()
+        raw = (m.group(2) or m.group(3) or "").strip()
+        cap = re.sub(r"\s+", " ", raw.strip(" .:;-–—*"))
+        # Stop caption at sentence-ish bleed into following prose
+        cap = re.split(
+            r"(?<=\w)\s+(?=(?:equal|are|is|was|were|have|has|this|these)\b)",
+            cap,
+            maxsplit=1,
+            flags=re.I,
+        )[0]
+        cap = cap.strip(" .:;-–—*")
+        if not label or label in seen:
+            continue
+        seen.add(label)
+        out.append((label, cap))
+    # Labels present without descriptive captions (e.g. lone ***Fig. 2.1***)
+    for label in extract_figure_refs(text):
+        if label not in seen:
+            seen.add(label)
+            out.append((label, ""))
+    return out
+
+
+def infer_figure_meta_from_text_hits(
+    images: list[dict[str, Any]],
+    text_hits: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """
+    When Milvus/OKF captions are generic ('Figure from …png'), recover
+    Fig. labels and captions from the same-page text (e.g. 'Fig. 2.2: Rhino…').
+    """
+    if not images or not text_hits:
+        return images
+
+    captions_by_page: dict[tuple[str, int], list[tuple[str, str]]] = {}
+    for h in text_hits:
+        source = str(h.get("source") or "").strip()
+        page = int(h.get("page") or 0)
+        if not source or page <= 0:
+            continue
+        key = (source, page)
+        pairs = extract_figure_captions(str(h.get("body") or ""))
+        if not pairs:
+            continue
+        existing = captions_by_page.setdefault(key, [])
+        seen = {lab for lab, _ in existing}
+        for lab, cap in pairs:
+            if lab not in seen:
+                existing.append((lab, cap))
+                seen.add(lab)
+
+    if not captions_by_page:
+        return images
+
+    # Group images by page for ordered assignment
+    by_page: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for img in images:
+        source = str(img.get("source") or "").strip()
+        page = int(img.get("page") or 0)
+        by_page.setdefault((source, page), []).append(img)
+
+    out: list[dict[str, Any]] = []
+    consumed: set[str] = set()
+    for key, page_imgs in by_page.items():
+        pairs = captions_by_page.get(key) or []
+        ordered = sort_images_for_page(page_imgs)
+        # Prefer matching existing labels; else zip by reading order
+        unused_pairs = list(pairs)
+        for img in ordered:
+            row = dict(img)
+            ip = str(row.get("image_path") or "").replace("\\", "/")
+            consumed.add(ip)
+            label = str(row.get("figure_label") or "").strip()
+            caption = str(row.get("caption") or "").strip()
+            weak_cap = (not caption) or caption.lower().startswith("figure from")
+
+            matched: tuple[str, str] | None = None
+            if label:
+                for i, (lab, cap) in enumerate(unused_pairs):
+                    if lab == label:
+                        matched = unused_pairs.pop(i)
+                        break
+            if matched is None and unused_pairs:
+                matched = unused_pairs.pop(0)
+
+            if matched:
+                lab, cap = matched
+                if not label:
+                    row["figure_label"] = lab
+                if weak_cap and cap:
+                    row["caption"] = f"Fig. {lab} — {cap}"
+                elif weak_cap and lab:
+                    row["caption"] = f"Fig. {lab}"
+                elif cap and lab and lab not in caption:
+                    # Keep richer caption but ensure label is visible for scoring
+                    row["caption"] = f"Fig. {lab} — {caption}" if caption else f"Fig. {lab} — {cap}"
+            out.append(row)
+
+    # Preserve any images not grouped (missing source/page)
+    for img in images:
+        ip = str(img.get("image_path") or "").replace("\\", "/")
+        if ip not in consumed:
+            out.append(dict(img))
     return out
 
 
@@ -782,7 +980,8 @@ def build_faithful_answer(
     citation_hit = ordered_pages[0][2]
 
     for page, body, hit in ordered_pages:
-        # Only images from this focused page (and matching figure labels when possible)
+        # Only images from this focused page that the text actually needs.
+        # Same-page dump is not allowed — empty is valid when no figure is relevant.
         page_imgs = by_page.get(page, [])
         wanted = set(extract_figure_refs(query)) | set(extract_figure_refs(body))
         if wanted:
@@ -791,8 +990,24 @@ def build_faithful_answer(
                 label = str(img.get("figure_label") or "").strip()
                 if label and label in wanted:
                     filtered.append(img)
-            # Keep page images if label filter emptied (labels may be missing)
-            page_imgs = filtered or page_imgs
+            if filtered:
+                page_imgs = filtered
+            else:
+                # Labels missing in metadata: keep only images that match a Fig. ref
+                # via caption/title; otherwise leave empty (no chapter collage).
+                matched = []
+                used_tmp: set[str] = set()
+                for ref in wanted:
+                    hit = match_image_for_fig_ref(ref, page_imgs, used_tmp)
+                    if hit:
+                        ip = str(hit.get("image_path") or "")
+                        if ip:
+                            used_tmp.add(ip)
+                            matched.append(hit)
+                page_imgs = matched
+        elif not re.search(r"(?i)\bfig(?:ure)?\b", body):
+            # Passage never mentions a figure — do not attach decorative page art
+            page_imgs = []
 
         section, placed = build_interleaved_page(
             body,
